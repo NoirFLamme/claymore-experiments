@@ -1,0 +1,34 @@
+{
+  "simulation": {
+    "gpuid": 0,
+    "fps": 120,
+    "frames": 12,
+    "default_dt": 5e-06
+  },
+  "models": [
+    {
+      "type": "particle",
+      "file": "two_dragons.sdf",
+      "constitutive": "fixed_corotated",
+      "volume": 7.4505806e-09,
+      "rho": 1000.0,
+      "youngs_modulus": 10000000.0,
+      "poisson_ratio": 0.4,
+      "offset": [
+        0.2,
+        0.1,
+        0.1
+      ],
+      "span": [
+        0.6,
+        0.6,
+        0.6
+      ],
+      "velocity": [
+        0.0,
+        -1.0,
+        0.0
+      ]
+    }
+  ]
+}

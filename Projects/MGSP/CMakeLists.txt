@@ -7,6 +7,7 @@ if (CUDA_FOUND)
 	
 	target_link_libraries(mgsp 
 		PRIVATE     mnio
+		PRIVATE mncuda
 					fmt
 	)
 

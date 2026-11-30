@@ -5,6 +5,10 @@
 
 #include <array>
 
+#ifndef GMPM_ENABLE_CUDA_GRAPHS
+#define GMPM_ENABLE_CUDA_GRAPHS 0
+#endif
+
 //NOLINTNEXTLINE(cppcoreguidelines-macro-usage) Macro usage necessary here for preprocessor if
 #define PRINT_CELL_OVERFLOW 0//TODO: Move to another place
 
@@ -47,6 +51,19 @@ namespace config {
 	constexpr int G_NUM_WARPS_PER_GRID_BLOCK	   = 1;
 	constexpr int G_NUM_WARPS_PER_CUDA_BLOCK	   = GBPCB;//>= G_NUM_GRID_BLOCKS_PER_CUDA_BLOCK
 	constexpr int G_PARTICLE_BATCH_CAPACITY		   = 128;
+
+	#ifndef GMPM_G2P2G_THREADS
+	#define GMPM_G2P2G_THREADS 128
+	#endif
+
+	constexpr int G_G2P2G_THREADS = GMPM_G2P2G_THREADS;
+
+	static_assert(
+		G_G2P2G_THREADS == 64 ||
+		G_G2P2G_THREADS == 128 ||
+		G_G2P2G_THREADS == 256,
+		"Unsupported G2P2G thread-block size"
+	);
 
 	constexpr float MODEL_PPC	= 8.0f;
 	constexpr float G_MODEL_PPC = MODEL_PPC;

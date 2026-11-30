@@ -13,7 +13,9 @@ endif()
 set(CUDA_FOUND ${CMAKE_CUDA_COMPILER})
 
 #Set Architecture
-set(CMAKE_CUDA_ARCHITECTURES native)
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 86)
+endif()
 
 # reference: https://cliutils.gitlab.io/modern-cmake/chapters/packages/CUDA.html
 function(CUDA_CONVERT_FLAGS EXISTING_TARGET)
@@ -62,15 +64,19 @@ function(add_cuda_executable binary)
 		)
 
 		GET_DEVICE_LINK_PATH(${binary} DEVICE_LINK_PATH)
+		if(MSVC)
+			target_link_libraries(${binary}
+				PRIVATE mncuda
+			)
+		endif()
 
-		target_link_libraries(${binary}
-			PRIVATE mncuda
-		)
-
-		target_link_options(${binary}
-			PRIVATE /NODEFAULTLIB:libcmt.lib
-		)
-
+		if(MSVC)
+			target_link_options(
+				target_name
+				PRIVATE
+				/NODEFAULTLIB:libcmt.lib
+			)
+		endif()
 		install(TARGETS
 			${binary}
 		)

@@ -4,6 +4,8 @@
 #include <MnBase/Memory/Allocator.h>
 #include <fmt/color.h>
 #include <fmt/core.h>
+#include <cstdio>
+#include <cstdlib>
 
 #include <vector>
 
@@ -301,7 +303,11 @@ inline void init_from_signed_distance_file(const std::string& filename, vec<std:
 		std::string file_path;
 		file_path.append(file_addr).append(filename).append(suffix);
 		FILE* fn;
-		fopen_s(&fn, file_path.c_str(), "rb");
+		fn = std::fopen(file_path.c_str(), "rb");
+		if (fn == nullptr) {
+			std::perror(file_path.c_str());
+    			std::exit(EXIT_FAILURE);
+		}
 		std::size_t read_num = std::fread(static_cast<float*>(sdisf.data()), sizeof(float), sdisf.size(), fn);
 		if(read_num != static_cast<size_t>(resolution.prod())) {
 			std::cout << "Error in loading file [" << filename.c_str() << "]: read in " << read_num << " entries, should be " << resolution.prod() << std::endl;

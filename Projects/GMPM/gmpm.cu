@@ -4,11 +4,16 @@
 #include <MnSystem/IO/IO.h>
 #include <fmt/color.h>
 #include <fmt/core.h>
-
+#include <cstdio>
+#include <stdexcept>
 #include <MnSystem/IO/ParticleIO.hpp>
 #include <cxxopts.hpp>
 #include <filesystem>
 #include <fstream>
+#include <chrono>
+#include <iostream>
+
+#include <cuda_profiler_api.h>
 
 #include "gmpm_simulator.cuh"
 namespace fs = std::filesystem;
@@ -25,14 +30,42 @@ const std::array K_TYPE_NAMES {"Null", "False", "True", "Object", "Array", "Stri
 // cube256_2.bin, 1048576
 // two_dragons.bin, 388950
 
-decltype(auto) load_model(std::size_t particle_counts, const std::string& filename) {
-	std::vector<std::array<float, mn::config::NUM_DIMENSIONS>> rawpos(particle_counts);
-	auto addr_str = std::string(AssetDirPath) + "MpmParticles/";
-	FILE* f;
-	fopen_s(&f, (addr_str + filename).c_str(), "rb");
-	std::fread(rawpos.data(), sizeof(float), rawpos.size() * mn::config::NUM_DIMENSIONS, f);
-	std::fclose(f);
-	return rawpos;
+decltype(auto) load_model(
+    std::size_t particle_counts,
+    const std::string& filename
+) {
+    std::vector<std::array<float, mn::config::NUM_DIMENSIONS>>
+        rawpos(particle_counts);
+
+    const auto addr_str =
+        std::string(AssetDirPath) + "MpmParticles/";
+    const auto path = addr_str + filename;
+
+    FILE* f = std::fopen(path.c_str(), "rb");
+
+    if(f == nullptr) {
+        throw std::runtime_error(
+            "Failed to open particle file: " + path
+        );
+    }
+
+    const auto values_read = std::fread(
+        rawpos.data(),
+        sizeof(float),
+        rawpos.size() * mn::config::NUM_DIMENSIONS,
+        f
+    );
+
+    std::fclose(f);
+
+    if(values_read !=
+       rawpos.size() * mn::config::NUM_DIMENSIONS) {
+        throw std::runtime_error(
+            "Incomplete particle file: " + path
+        );
+    }
+
+    return rawpos;
 }
 
 struct SimulatorConfigs {
@@ -198,9 +231,48 @@ int main(int argc, char* argv[]) {
 		);
 	}
 	*/
+	// getchar();
+
+	//benchmark->main_loop();
 	getchar();
 
+
+	auto sync_for_timing = []() {
+    const cudaError_t status = cudaDeviceSynchronize();
+
+    if (status != cudaSuccess) {
+        std::cerr << "CUDA synchronization failed: "
+                  << cudaGetErrorString(status) << '\n';
+        return false;
+    }
+
+    return true;
+	};
+
+	if (!sync_for_timing()) {
+		return 1;
+	}
+
+	cudaProfilerStart();
+
+	const auto loop_start = std::chrono::steady_clock::now();
+
 	benchmark->main_loop();
+
+	if (!sync_for_timing()) {
+		return 1;
+	}
+
+	const auto loop_end = std::chrono::steady_clock::now();
+
+	const double loop_ms =
+		std::chrono::duration<double, std::milli>(
+			loop_end - loop_start
+		).count();
+
+	cudaProfilerStop();
+
+	std::cout << "BENCH_LOOP_MS " << loop_ms << '\n';
 	///
 	mn::IO::flush();
 	benchmark.reset();

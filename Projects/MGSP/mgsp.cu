@@ -2,7 +2,10 @@
 #include <MnBase/Math/Vec.h>
 #include <MnSystem/Cuda/Cuda.h>
 #include <MnSystem/IO/IO.h>
-
+#include <cstdio>
+#include <cstdlib>
+#include <chrono>
+#include <cmath>
 #include <MnSystem/IO/ParticleIO.hpp>
 
 #include "mgsp_benchmark.cuh"
@@ -22,7 +25,11 @@ decltype(auto) load_model(std::size_t particle_counts, const std::string& filena
 	std::vector<std::array<float, mn::config::NUM_DIMENSIONS>> rawpos(particle_counts);
 	auto addr_str = std::string(AssetDirPath) + "MpmParticles/";
 	FILE* f;
-	fopen_s(&f, (addr_str + filename).c_str(), "rb");
+	f = std::fopen((addr_str + filename).c_str(), "rb");
+	if (f == nullptr) {
+    		std::perror((addr_str + filename).c_str());
+    		std::exit(EXIT_FAILURE);
+	}
 	std::fread(rawpos.data(), sizeof(float), rawpos.size() * mn::config::NUM_DIMENSIONS, f);
 	std::fclose(f);
 	return rawpos;
@@ -31,7 +38,7 @@ decltype(auto) load_model(std::size_t particle_counts, const std::string& filena
 //NOLINTBEGIN(readability-magic-numbers) Numbers are scenario parameters
 // load from analytic levelset
 // init models
-void init_models(std::array<std::vector<std::array<float, mn::config::NUM_DIMENSIONS>>, mn::config::G_DEVICE_COUNT> models, int opt = 0) {
+void init_models(std::array<std::vector<std::array<float, mn::config::NUM_DIMENSIONS>>, mn::config::G_DEVICE_COUNT>& models, int opt = 0) {
 	(void) DRAGON_PARTICLES_SIZE;
 	(void) CUBE_256_2_SIZE;
 	(void) TWO_DRAGONS_SIZE;
@@ -82,20 +89,45 @@ void init_models(std::array<std::vector<std::array<float, mn::config::NUM_DIMENS
 //NOLINTEND(readability-magic-numbers)
 
 int main() {
-	mn::Cuda::startup();
+    static_assert(mn::config::G_DEVICE_COUNT==2,"This experiment targets exactly two GPUs");
+    int visible=0;mn::MgspStageGraph::check(cudaGetDeviceCount(&visible),"device count");
+    if(visible!=2) {std::fprintf(stderr,"MGSP needs exactly 2 visible GPUs, got %d\n",visible);return 2;}
+    mn::Cuda::startup();
 
 	std::array<std::vector<std::array<float, mn::config::NUM_DIMENSIONS>>, mn::config::G_DEVICE_COUNT> models;
 
 	auto benchmark = std::make_unique<mn::MgspBenchmark>();
 	/// init
-	init_models(models, SCENARIO);
+    const int interface_scene=mn::mgsp_env_int("MGSP_BENCH_INTERFACE",1,0,1);
+    if(interface_scene) {
+        // Adjacent half boxes overlap in grid support across x=132 cells.
+        for(int did=0;did<2;++did) {
+            const int first_x=116+did*16;
+            models[did]=mn::sample_uniform_box(mn::config::G_DX,
+                mn::ivec3{first_x,32,112},mn::ivec3{first_x+16,56,136});
+        }
+    } else init_models(models,SCENARIO);
+    std::printf("MGSP_BENCH_CONFIG devices=2 graphs=%d interface=%d frames=%d fps=%llu dt=%.9g threads=128\n",
+        benchmark->use_cuda_graphs?1:0,interface_scene,benchmark->bench_frames,
+        static_cast<unsigned long long>(benchmark->fps),benchmark->dt_default);
 
 	for(int did = 0; did < mn::config::G_DEVICE_COUNT; ++did) {
-		benchmark->init_model(did, models[did]);
+        if(models[did].empty()) {std::fprintf(stderr,"Empty MGSP model on GPU %d\n",did);return 3;}
+        benchmark->init_model(did,models[did]);
 	}
 	// benchmark->init_boundary("candy_base");
 
-	benchmark->main_loop();
+    auto synchronize_all=[]() {
+        for(int did=0;did<2;++did) {mn::MgspStageGraph::check(cudaSetDevice(did),"select for timing");mn::MgspStageGraph::check(cudaDeviceSynchronize(),"timing boundary");}
+    };
+    synchronize_all();const auto loop_start=std::chrono::steady_clock::now();
+    benchmark->main_loop();
+    synchronize_all();const auto loop_end=std::chrono::steady_clock::now();
+    const double loop_ms=std::chrono::duration<double,std::milli>(loop_end-loop_start).count();
+    std::printf("MGSP_BENCH_LOOP_MS %.9f\nMGSP_BENCH_STEPS %llu\n",loop_ms,static_cast<unsigned long long>(benchmark->cur_step));
+    benchmark->print_graph_stats();
+    benchmark->finish_graphs();
+    benchmark->finish_scan_workspaces();
 	///
 	mn::IO::flush();
 	benchmark.reset();

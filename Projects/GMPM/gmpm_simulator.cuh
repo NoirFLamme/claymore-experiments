@@ -14,11 +14,19 @@
 #include <array>
 #include <vector>
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
 #include "grid_buffer.cuh"
 #include "hash_table.cuh"
 #include "mgmpm_kernels.cuh"
 #include "particle_buffer.cuh"
 #include "settings.h"
+#if GMPM_ENABLE_CUDA_GRAPHS
+#include "g2p2g_graph.cuh"
+#endif
 
 namespace mn {
 
@@ -102,6 +110,9 @@ struct GmpmSimulator {
 	std::vector<ParticleArray> particles								= {};
 
 	Intermediates tmps;
+#if GMPM_ENABLE_CUDA_GRAPHS
+	std::array<G2P2GGraph, BIN_COUNT> g2p2g_graphs;
+#endif
 
 	/// data on host
 	char rollid;
@@ -301,6 +312,25 @@ struct GmpmSimulator {
 
 	//NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic) Current c++ version does not yet support std::span
 	void main_loop() {
+        const char* graph_env = std::getenv("GMPM_USE_CUDA_GRAPHS");
+        if (graph_env && std::strcmp(graph_env, "0") && std::strcmp(graph_env, "1")) {
+            std::fprintf(stderr, "GMPM_USE_CUDA_GRAPHS must be 0 or 1\n");
+            std::abort();
+        }
+        const bool use_g2p2g_graphs = graph_env && !std::strcmp(graph_env, "1");
+#if !GMPM_ENABLE_CUDA_GRAPHS
+        if (use_g2p2g_graphs) {
+            std::fprintf(stderr, "Rebuild with -DGMPM_ENABLE_CUDA_GRAPHS=ON\n");
+            std::abort();
+        }
+#endif
+        if (use_g2p2g_graphs && get_model_count() != 1) {
+            std::fprintf(stderr, "This graph experiment supports exactly one material model\n");
+            std::abort();
+        }
+        fmt::print("GMPM_SUBMISSION {} G2P2G_THREADS={}\n",
+                   use_g2p2g_graphs ? "graph" : "stream", config::G_G2P2G_THREADS);
+
 		/// initial
 		const Duration seconds_per_frame(Duration(1) / Duration(fps));
 		{
@@ -317,6 +347,9 @@ struct GmpmSimulator {
 
 		fmt::print(fmt::emphasis::bold, "{} --{}--> {}, defaultDt: {}\n", cur_time.count(), dt.count(), seconds_per_frame.count(), dt_default.count());
 		initial_setup();
+
+		check_cuda_errors(cudaDeviceSynchronize());
+		const auto frames_start = std::chrono::steady_clock::now();
 
 		cur_time = Duration::zero();
 		for(cur_frame = 1; cur_frame <= nframes; ++cur_frame) {
@@ -366,6 +399,19 @@ struct GmpmSimulator {
 					auto& cu_dev = Cuda::ref_cuda_context(gpuid);
 					CudaTimer timer {cu_dev.stream_compute()};
 
+#if GMPM_ENABLE_CUDA_GRAPHS
+                    // Rebuild outside the graph whenever allocation epochs change.
+                    // This also handles an allocator reusing the same address.
+                    bool graph_buffers_resize = checked_counts[0] > 0;
+                    for (const auto pending : checked_bin_counts) {
+                        graph_buffers_resize = graph_buffers_resize || pending > 0;
+                    }
+                    if (use_g2p2g_graphs && graph_buffers_resize) {
+                        cu_dev.syncStream<streamIdx::COMPUTE>();
+                        for (auto& graph : g2p2g_graphs) graph.reset();
+                    }
+#endif
+
 					//Resize particle buffers if we increased the size of active bins
 					//This also removes all particle data of next particle buffer but does not clear it
 					for(int i = 0; i < get_model_count(); ++i) {
@@ -379,6 +425,32 @@ struct GmpmSimulator {
 
 					timer.tick();
 
+#if GMPM_ENABLE_CUDA_GRAPHS
+                    if (use_g2p2g_graphs && neighbor_block_count > 0 &&
+                        partition_block_count > 0 && exterior_block_count > 0) {
+                        auto& graph = g2p2g_graphs[static_cast<std::size_t>(rollid)];
+                        match(particle_bins[rollid][0])([this, &cu_dev, &graph](const auto& particle_buffer) {
+                            using Buffer = std::decay_t<decltype(particle_buffer)>;
+                            auto& next_buffer = get<Buffer>(particle_bins[(rollid + 1) % BIN_COUNT][0]);
+                            graph.launch(
+                                cu_dev.stream_compute(),
+                                static_cast<unsigned>(neighbor_block_count),
+                                static_cast<unsigned>(partition_block_count),
+                                static_cast<unsigned>(config::G_G2P2G_THREADS),
+                                static_cast<unsigned>(config::G_BLOCKVOLUME),
+                                next_buffer.cell_particle_counts,
+                                static_cast<std::size_t>(exterior_block_count) * config::G_BLOCKVOLUME,
+                                clear_grid<GridBuffer>,
+                                g2p2g<Partition<1>, GridBuffer, Buffer::MATERIAL_TYPE>,
+                                grid_blocks[1],
+                                static_cast<const void*>(&grid_blocks[1].val_1d(_0, 0)),
+                                dt, next_dt, particle_buffer, next_buffer,
+                                partitions[(rollid + 1) % BIN_COUNT], partitions[rollid],
+                                grid_blocks[0], grid_blocks[1]);
+                        });
+                    } else
+#endif
+                    {
 					//Clear the grid
 					grid_blocks[1].reset(neighbor_block_count, cu_dev);
 
@@ -392,9 +464,23 @@ struct GmpmSimulator {
 						//Perform g2p2g
 						match(particle_bins[rollid][i])([this, &cu_dev, &i](const auto& particle_buffer) {
 							//partition_block_count; G_PARTICLE_BATCH_CAPACITY
-							cu_dev.compute_launch({partition_block_count, config::G_PARTICLE_BATCH_CAPACITY}, g2p2g, dt, next_dt, particle_buffer, get<typename std::decay_t<decltype(particle_buffer)>>(particle_bins[(rollid + 1) % BIN_COUNT][i]), partitions[(rollid + 1) % BIN_COUNT], partitions[rollid], grid_blocks[0], grid_blocks[1]);
+							// cu_dev.compute_launch({partition_block_count, config::G_PARTICLE_BATCH_CAPACITY}, g2p2g, dt, next_dt, particle_buffer, get<typename std::decay_t<decltype(particle_buffer)>>(particle_bins[(rollid + 1) % BIN_COUNT][i]), partitions[(rollid + 1) % BIN_COUNT], partitions[rollid], grid_blocks[0], grid_blocks[1]);
+							cu_dev.compute_launch(
+								{partition_block_count, config::G_G2P2G_THREADS},
+								g2p2g,
+								dt,
+								next_dt,
+								particle_buffer,
+								get<typename std::decay_t<decltype(particle_buffer)>>(
+									particle_bins[(rollid + 1) % BIN_COUNT][i]),
+								partitions[(rollid + 1) % BIN_COUNT],
+								partitions[rollid],
+								grid_blocks[0],
+								grid_blocks[1]
+							);
 						});
 					}
+                    }
 					cu_dev.syncStream<streamIdx::COMPUTE>();
 
 					timer.tock(fmt::format("GPU[{}] frame {} step {} g2p2g", gpuid, cur_frame, cur_step));
@@ -586,10 +672,46 @@ struct GmpmSimulator {
 				"-----\n"
 			);
 		}
-	outer_loop_end:
-		(void) nullptr;//We need a statement to have a valid jump label
-	}
-	//NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    outer_loop_end:
+        check_cuda_errors(cudaDeviceSynchronize());
+
+        const auto frames_end = std::chrono::steady_clock::now();
+        const double frames_ms =
+            std::chrono::duration<double, std::milli>(
+                frames_end - frames_start
+            ).count();
+
+        fmt::print("BENCH_FRAMES_MS {:.6f}\n", frames_ms);
+#if GMPM_ENABLE_CUDA_GRAPHS
+        if (use_g2p2g_graphs) {
+            unsigned graphs = 0;
+            unsigned long long launches = 0, builds = 0;
+            double setup_ms = 0;
+            for (const auto& graph : g2p2g_graphs) {
+                graphs += graph.instantiated() ? 1u : 0u;
+                launches += graph.launches();
+                builds += graph.builds();
+                setup_ms += graph.setup_ms();
+            }
+            fmt::print("GMPM_GRAPH_STATS graphs={} builds={} launches={} setup_ms={:.6f}\n",
+                       graphs, builds, launches, setup_ms);
+            unsigned long long clear_updates = 0, reset_updates = 0;
+            unsigned long long transfer_updates = 0, clear_skips = 0, reset_skips = 0;
+            for (const auto& graph : g2p2g_graphs) {
+                clear_updates += graph.clear_updates();
+                reset_updates += graph.reset_updates();
+                transfer_updates += graph.transfer_updates();
+                clear_skips += graph.clear_skips();
+                reset_skips += graph.reset_skips();
+            }
+            fmt::print("GMPM_GRAPH_UPDATES caching={} clear={} reset={} transfer={} skip_clear={} skip_reset={}\n",
+                       g2p2g_graphs[0].caching() ? 1 : 0, clear_updates,
+                       reset_updates, transfer_updates, clear_skips, reset_skips);
+
+        }
+#endif
+    }
+    //NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 
 	void output_model() {
 		auto& cu_dev = Cuda::ref_cuda_context(gpuid);

@@ -49,10 +49,15 @@ namespace math {
    R is guaranteed to be the closest rotation to A.
 */
 	template<typename T>
-	__forceinline__ __host__ __device__ void polar_decomposition(const std::array<T, 4>& a, const std::array<T, 4>& r, const std::array<T, 4>& s) {
+	__forceinline__ __host__ __device__
+	void polar_decomposition(
+		const std::array<T, 4>& a,
+		std::array<T, 4>& r,
+		std::array<T, 4>& s
+	) {
 		GivensRotation<T> rotation(0, 1);
 		polar_decomposition(a, rotation, s);
-		rotation.fill<2>(R);
+		rotation.template fill<2>(r);
 	}
 
 }// namespace math

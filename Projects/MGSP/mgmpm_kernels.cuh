@@ -430,8 +430,8 @@ __global__ void g2p2g(float dt, float new_dt, const ivec3* __restrict__ blocks, 
 		}
 		blockid = partition.active_keys[blockIdx.x];
 
-		int src_blockno			 = static_cast<int>(blockIdx.x);
-		int particle_bucket_size = next_particle_buffer.particle_bucket_sizes[src_blockno];
+		src_blockno			 = static_cast<int>(blockIdx.x);
+		int particle_bucket_size = partition.particle_bucket_sizes[src_blockno];
 		if(particle_bucket_size == 0) {
 			return;
 		}
@@ -671,8 +671,8 @@ __global__ void g2p2g(float dt, float new_dt, const ivec3* __restrict__ blocks, 
 		}
 		blockid = partition.active_keys[blockIdx.x];
 
-		int src_blockno			 = static_cast<int>(blockIdx.x);
-		int particle_bucket_size = next_particle_buffer.particle_bucket_sizes[src_blockno];
+		src_blockno			 = static_cast<int>(blockIdx.x);
+		int particle_bucket_size = partition.particle_bucket_sizes[src_blockno];
 		if(particle_bucket_size == 0) {
 			return;
 		}
@@ -917,8 +917,8 @@ __global__ void g2p2g(float dt, float new_dt, const ivec3* __restrict__ blocks, 
 		}
 		blockid = partition.active_keys[blockIdx.x];
 
-		int src_blockno			 = static_cast<int>(blockIdx.x);
-		int particle_bucket_size = next_particle_buffer.particle_bucket_sizes[src_blockno];
+		src_blockno			 = static_cast<int>(blockIdx.x);
+		int particle_bucket_size = partition.particle_bucket_sizes[src_blockno];
 		if(particle_bucket_size == 0) {
 			return;
 		}
@@ -1168,8 +1168,8 @@ __global__ void g2p2g(float dt, float new_dt, const ivec3* __restrict__ blocks, 
 		}
 		blockid = partition.active_keys[blockIdx.x];
 
-		int src_blockno			 = static_cast<int>(blockIdx.x);
-		int particle_bucket_size = next_particle_buffer.particle_bucket_sizes[src_blockno];
+		src_blockno			 = static_cast<int>(blockIdx.x);
+		int particle_bucket_size = partition.particle_bucket_sizes[src_blockno];
 		if(particle_bucket_size == 0) {
 			return;
 		}

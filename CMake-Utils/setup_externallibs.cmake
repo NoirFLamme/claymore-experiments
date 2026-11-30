@@ -49,7 +49,9 @@ CPMAddPackage(
 )
 
 #Set new timestamps
-cmake_policy(SET CMP0135 NEW)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
 set(CMAKE_POLICY_DEFAULT_CMP0135 NEW)
 
 # ranges

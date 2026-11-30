@@ -12,6 +12,9 @@
 #include <MnBase/Profile/CudaTimers.cuh>
 #include <MnSystem/IO/ParticleIO.hpp>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cub/device/device_scan.cuh>
 #include <vector>
 
 #include "boundary_condition.cuh"
@@ -22,6 +25,9 @@
 #include "mgmpm_kernels.cuh"
 #include "particle_buffer.cuh"
 #include "settings.h"
+#include "mgsp_stage_graph.cuh"
+#include <cmath>
+#include <cstdint>
 
 namespace mn {
 
@@ -65,6 +71,9 @@ struct MgspBenchmark {
 	};
 
 	struct Intermediates {
+        void* scan_workspace = nullptr;
+        std::size_t scan_workspace_bytes = 0;
+        unsigned scan_calls = 0, scan_allocations = 0, scan_verified = 0;
 		void* base;
 
 		int* d_tmp;
@@ -140,7 +149,12 @@ struct MgspBenchmark {
 	Instance<signed_distance_field_> host_data;
 
 	/// control
-	bool b_running;
+	std::atomic_bool b_running;
+	const int scan_mode = mgsp_env_int("MGSP_SCAN_MODE",0,0,2);
+	const bool use_cuda_graphs = mgsp_env_int("MGSP_USE_CUDA_GRAPHS",0,0,1)!=0;
+	const int bench_frames=mgsp_env_int("MGSP_BENCH_FRAMES",2,1,120);
+	std::array<std::array<MgspStageGraph,2>,config::G_DEVICE_COUNT> prelude_graphs;
+	std::array<std::array<MgspStageGraph,2>,config::G_DEVICE_COUNT> nonhalo_graphs;
 	std::array<ThreadsafeQueue<std::function<void(int)>>, config::G_DEVICE_COUNT> jobs;
 	std::array<std::thread, config::G_DEVICE_COUNT> ths;///< thread is not trivial
 	std::mutex mut_slave;
@@ -156,13 +170,13 @@ struct MgspBenchmark {
 	MgspBenchmark()
 		: dt()
 		, next_dt()
-		, dt_default(DEFAULT_DT)
+		, dt_default(mgsp_env_dt())
 		, cur_time(0.f)
 		, max_vel()
 		, rollid(0)
 		, cur_frame(0)
 		, cur_step(0)
-		, fps(DEFAULT_FPS)
+		, fps(mgsp_env_int("MGSP_BENCH_FPS",1200,1,2400))
 		, host_data()
 		, b_running(true) {
 		// data
@@ -201,7 +215,8 @@ struct MgspBenchmark {
 		do {
 			cv_slave.notify_all();
 		} while(!is_empty());
-		b_running = false;
+		{ std::lock_guard<std::mutex> lock(mut_slave); b_running = false; }
+		cv_slave.notify_all();
 		for(auto& th: ths) {
 			th.join();
 		}
@@ -266,28 +281,139 @@ struct MgspBenchmark {
 	}
 	//NOLINTEND(readability-magic-numbers)
 
-	template<typename CudaContext>
-	void exclusive_scan(int count, int const* const in, int* out, CudaContext& cu_dev) {
-//TODO:Not sure, what it does. Maybe remove or create names control macro for activation
-#if 1//NOLINT(readability-avoid-unconditional-preprocessor-if)
-		auto policy = thrust::cuda::par.on(static_cast<cudaStream_t>(cu_dev.stream_compute()));
-		thrust::exclusive_scan(policy, get_device_ptr(in), get_device_ptr(in) + count, get_device_ptr(out));
-#else
-		std::size_t temp_storage_bytes = 0;
-		auto plus_op				   = [] __device__(const int& a, const int& b) {
-			  return a + b;
-		};
-		check_cuda_errors(cub::DeviceScan::ExclusiveScan(nullptr, temp_storage_bytes, in, out, plus_op, 0, count, cu_dev.stream_compute()));
-		void* d_tmp = tmps[cu_dev.get_dev_id()].d_tmp;
-		check_cuda_errors(cub::DeviceScan::ExclusiveScan(d_tmp, temp_storage_bytes, in, out, plus_op, 0, count, cu_dev.stream_compute()));
-#endif
-	}
+    template<typename CudaContext>
+    void exclusive_scan(int count, const int* in, int* out, CudaContext& cu_dev) {
+        auto stream = static_cast<cudaStream_t>(cu_dev.stream_compute());
+        auto& scratch = tmps[cu_dev.get_dev_id()];
+        ++scratch.scan_calls;
+        auto run_thrust = [&]() {
+            auto policy = thrust::cuda::par.on(stream);
+            thrust::exclusive_scan(policy, get_device_ptr(in), get_device_ptr(in) + count,
+                                   get_device_ptr(out));
+        };
+        if (scan_mode == 0) {
+            run_thrust();
+            return;
+        }
+
+        // Both scans on each GPU are ordered on the same compute stream.
+        std::size_t bytes = 0;
+        check_cuda_errors(cub::DeviceScan::ExclusiveSum(nullptr, bytes, in, out, count, stream));
+        if (scratch.scan_workspace == nullptr || bytes > scratch.scan_workspace_bytes) {
+            if (scratch.scan_workspace != nullptr) {
+                check_cuda_errors(cudaStreamSynchronize(stream));
+                check_cuda_errors(cudaFree(scratch.scan_workspace));
+            }
+            scratch.scan_workspace_bytes = bytes ? bytes : 1;
+            check_cuda_errors(cudaMalloc(&scratch.scan_workspace, scratch.scan_workspace_bytes));
+            ++scratch.scan_allocations;
+        }
+
+        // Verification is a separate, untimed comparison of the actual integer outputs.
+        std::vector<int> reference;
+        if (scan_mode == 2) {
+            reference.resize(count);
+            run_thrust();
+            check_cuda_errors(cudaMemcpyAsync(reference.data(), out, count * sizeof(int),
+                                               cudaMemcpyDeviceToHost, stream));
+            check_cuda_errors(cudaStreamSynchronize(stream));
+        }
+        auto capacity = scratch.scan_workspace_bytes;
+        check_cuda_errors(cub::DeviceScan::ExclusiveSum(scratch.scan_workspace, capacity,
+                                                         in, out, count, stream));
+        if (scan_mode == 2) {
+            std::vector<int> observed(count);
+            check_cuda_errors(cudaMemcpyAsync(observed.data(), out, count * sizeof(int),
+                                               cudaMemcpyDeviceToHost, stream));
+            check_cuda_errors(cudaStreamSynchronize(stream));
+            if (reference != observed) {
+                fmt::print(stderr, "MGSP_SCAN_MISMATCH device={} count={}\n", cu_dev.get_dev_id(), count);
+                std::abort();
+            }
+            ++scratch.scan_verified;
+        }
+    }
+
+    void finish_scan_workspaces() {
+        issue([this](int did) {
+            auto& scratch = tmps[did];
+            fmt::print("MGSP_SCAN_STATS device={} mode={} calls={} allocations={} bytes={} verified={}\n",
+                       did, scan_mode, scratch.scan_calls, scratch.scan_allocations,
+                       scratch.scan_workspace_bytes, scratch.scan_verified);
+            if (scratch.scan_workspace != nullptr) {
+                check_cuda_errors(cudaStreamSynchronize(Cuda::ref_cuda_context(did).stream_compute()));
+                check_cuda_errors(cudaFree(scratch.scan_workspace));
+                scratch.scan_workspace = nullptr;
+            }
+        });
+        sync();
+    }
 
 	float get_mass(int did) {
 		return match(particle_bins[rollid][did])([&](const auto& particle_buffer) {
 			return particle_buffer.mass;
 		});
 	}
+
+	void reset_device_graphs(int did) {
+        for(int orientation=0;orientation<2;++orientation) {
+            prelude_graphs[did][orientation].reset();
+            nonhalo_graphs[did][orientation].reset();
+        }
+    }
+    void finish_graphs() {
+        issue([this](int did) { reset_device_graphs(did); });
+        sync();
+    }
+    void print_graph_stats() const {
+        for(int did=0;did<config::G_DEVICE_COUNT;++did) {
+            unsigned long long pre=0, non=0, builds=0, updates=0;double setup=0;
+            for(int o=0;o<2;++o) {
+                pre+=prelude_graphs[did][o].launches();non+=nonhalo_graphs[did][o].launches();
+                builds+=prelude_graphs[did][o].builds()+nonhalo_graphs[did][o].builds();
+                updates+=prelude_graphs[did][o].updates()+nonhalo_graphs[did][o].updates();
+                setup+=prelude_graphs[did][o].setup_ms()+nonhalo_graphs[did][o].setup_ms();
+            }
+            fmt::print("MGSP_GRAPH_STATS device={} enabled={} builds={} prelude_launches={} nonhalo_launches={} updates={} setup_ms={:.6f}\n",
+                       did,use_cuda_graphs?1:0,builds,pre,non,updates,setup);
+        }
+    }
+    template<typename Particle>
+    void launch_g2p_stage(int did,bool prelude,const Particle particle_buffer) {
+        auto& cu_dev=Cuda::ref_cuda_context(did);
+        using P=std::decay_t<Particle>;
+        auto next_particle=get<P>(particle_bins[rollid ^ 1][did]);
+        auto prev=partitions[rollid ^ 1][did];auto partition=partitions[rollid][did];
+        auto grid=grid_blocks[0][did];auto next_grid=grid_blocks[1][did];
+        const int work=prelude?partition.h_count:partition_block_count[did];
+        const ivec3* blocks=prelude?static_cast<const ivec3*>(partition.halo_blocks):nullptr;
+        const int ngrid=nbcount[did];
+        const std::size_t elements=std::size_t(exterior_block_count[did])*config::G_BLOCKVOLUME;
+        if(!use_cuda_graphs) {
+            if(prelude) {
+                if(ngrid>0)grid_blocks[1][did].reset(ngrid,cu_dev);
+                if(elements)check_cuda_errors(cudaMemsetAsync(partition.cell_particle_counts,0,sizeof(int)*elements,cu_dev.stream_compute()));
+            }
+            if(work>0)cu_dev.compute_launch({work,128,(512*3*4)+(512*4*4)},g2p2g,dt,next_dt,blocks,particle_buffer,next_particle,prev,partition,grid,next_grid);
+            return;
+        }
+        // The graph is owned by this worker/device/orientation; communication remains external.
+        using Kernel=void(*)(float,float,const ivec3*,P,P,decltype(prev),decltype(partition),decltype(grid),decltype(next_grid));
+        Kernel transfer=g2p2g<decltype(prev),decltype(grid)>;
+        auto current_particle=particle_buffer;
+        void* args[]={&dt,&next_dt,&blocks,&current_particle,&next_particle,&prev,&partition,&grid,&next_grid};
+        cudaKernelNodeParams transfer_params{};
+        transfer_params.func=reinterpret_cast<void*>(transfer);transfer_params.gridDim=dim3(work>0?work:1);
+        transfer_params.blockDim=dim3(128);transfer_params.sharedMemBytes=(512*3*4)+(512*4*4);transfer_params.kernelParams=args;
+        void* clear_args[]={&next_grid};cudaKernelNodeParams clear_params{};
+        clear_params.func=reinterpret_cast<void*>(clear_grid<decltype(next_grid)>);
+        clear_params.gridDim=dim3(ngrid>0?ngrid:1);clear_params.blockDim=dim3(config::G_BLOCKVOLUME);clear_params.kernelParams=clear_args;
+        cudaMemsetParams reset_params{};reset_params.dst=partition.cell_particle_counts;
+        reset_params.elementSize=sizeof(int);reset_params.width=elements;reset_params.height=1;
+        if(prelude) {
+            if(ngrid>0 || elements || work>0)prelude_graphs[did][rollid].launch(cu_dev.stream_compute(),ngrid>0?&clear_params:nullptr,elements?&reset_params:nullptr,work>0?&transfer_params:nullptr);
+        } else if(work>0)nonhalo_graphs[did][rollid].launch(cu_dev.stream_compute(),nullptr,nullptr,&transfer_params);
+    }
 
 	void check_capacity(int did) {
 		//TODO: Is that right? Maybe create extra parameter for this?
@@ -365,7 +491,7 @@ struct MgspBenchmark {
 		fmt::print(fmt::emphasis::bold, "{} --{}--> {}, defaultDt: {}\n", cur_time, dt, initial_next_time, dt_default);
 		initial_setup();
 		cur_time = dt;
-		for(cur_frame = 1; cur_frame <= config::G_TOTAL_FRAME_COUNT; ++cur_frame) {
+		for(cur_frame = 1; cur_frame <= static_cast<uint64_t>(bench_frames); ++cur_frame) {
 			const float next_time = static_cast<float>(cur_frame) / static_cast<float>(fps);
 			for(; cur_time < next_time; cur_time += dt, cur_step++) {
 				/// max grid vel
@@ -373,6 +499,7 @@ struct MgspBenchmark {
 					auto& cu_dev = Cuda::ref_cuda_context(did);
 					/// check capacity
 					check_capacity(did);
+					if(use_cuda_graphs && (checked_counts[did][0] || checked_counts[did][1]))reset_device_graphs(did);
 					float* d_max_vel = tmps[did].d_max_vel;
 					CudaTimer timer {cu_dev.stream_compute()};
 					timer.tick();
@@ -424,6 +551,7 @@ struct MgspBenchmark {
 
 					/// check capacity
 					if(checked_counts[did][1] > 0) {
+                        if(use_cuda_graphs)reset_device_graphs(did);
 						match(particle_bins[rollid ^ 1][did])([this, &did](auto& particle_buffer) {
 							particle_buffer.resize(DeviceAllocator {}, cur_num_active_bins[did]);
 						});
@@ -431,16 +559,9 @@ struct MgspBenchmark {
 					}
 
 					timer.tick();
-					// grid
-					grid_blocks[1][did].reset(nbcount[did], cu_dev);
-					// adv map
-					check_cuda_errors(cudaMemsetAsync(partitions[rollid][did].cell_particle_counts, 0, sizeof(int) * exterior_block_count[did] * config::G_BLOCKVOLUME, cu_dev.stream_compute()));
-					// g2p2g
-					match(particle_bins[rollid][did])([this, &did, &cu_dev](const auto& particle_buffer) {
-						if(partitions[rollid][did].h_count) {
-							cu_dev.compute_launch({partitions[rollid][did].h_count, 128, (512 * 3 * 4) + (512 * 4 * 4)}, g2p2g, dt, next_dt, static_cast<const ivec3*>(partitions[rollid][did].halo_blocks), particle_buffer, get<typename std::decay_t<decltype(particle_buffer)>>(particle_bins[rollid ^ 1][did]), partitions[rollid ^ 1][did], partitions[rollid][did], grid_blocks[0][did], grid_blocks[1][did]);
-						}
-					});
+                    match(particle_bins[rollid][did])([this,&did](const auto& particle_buffer) {
+                        launch_g2p_stage(did,true,particle_buffer);
+                    });
 					cu_dev.syncStream<streamIdx::COMPUTE>();
 					timer.tock(fmt::format("GPU[{}] frame {} step {} halo_g2p2g", did, cur_frame, cur_step));
 				});
@@ -453,11 +574,12 @@ struct MgspBenchmark {
 					CudaTimer timer {cu_dev.stream_compute()};
 
 					timer.tick();
-					match(particle_bins[rollid][did])([this, &did, &cu_dev](const auto& particle_buffer) {
-						cu_dev.compute_launch({partition_block_count[did], 128, (512 * 3 * 4) + (512 * 4 * 4)}, g2p2g, dt, next_dt, static_cast<const ivec3*>(nullptr), particle_buffer, get<typename std::decay_t<decltype(particle_buffer)>>(particle_bins[rollid ^ 1][did]), partitions[rollid ^ 1][did], partitions[rollid][did], grid_blocks[0][did], grid_blocks[1][did]);
-					});
+                    match(particle_bins[rollid][did])([this,&did](const auto& particle_buffer) {
+                        launch_g2p_stage(did,false,particle_buffer);
+                    });
 					timer.tock(fmt::format("GPU[{}] frame {} step {} non_halo_g2p2g", did, cur_frame, cur_step));
 					if(checked_counts[did][0] > 0) {
+                        if(use_cuda_graphs)reset_device_graphs(did);
 						partitions[rollid ^ 1][did].resize_partition(DeviceAllocator {}, cur_num_active_blocks[did]);
 						checked_counts[did][0]--;
 					}
@@ -510,6 +632,7 @@ struct MgspBenchmark {
 
 					/// check capacity
 					if(checked_counts[did][0] > 0) {
+                        if(use_cuda_graphs)reset_device_graphs(did);
 						grid_blocks[0][did].resize(DeviceAllocator {}, cur_num_active_blocks[did]);
 					}
 					/// rearrange grid blocks
@@ -520,6 +643,7 @@ struct MgspBenchmark {
 					timer.tock(fmt::format("GPU[{}] frame {} step {} copy_grid_blocks", did, cur_frame, cur_step));
 					/// check capacity
 					if(checked_counts[did][0] > 0) {
+                        if(use_cuda_graphs)reset_device_graphs(did);
 						grid_blocks[1][did].resize(DeviceAllocator {}, cur_num_active_blocks[did]);
 						tmps[did].resize(cur_num_active_blocks[did]);
 					}
@@ -579,6 +703,16 @@ struct MgspBenchmark {
 		models[did].resize(particle_count);
 		check_cuda_errors(cudaMemcpyAsync(models[did].data(), (void*) &particles[did].val_1d(_0, 0), sizeof(std::array<float, 3>) * (particle_count), cudaMemcpyDefault, cu_dev.stream_compute()));
 		cu_dev.syncStream<streamIdx::COMPUTE>();
+        double sums[3]={0,0,0}, squares[3]={0,0,0};int finite=1;
+        for(const auto& position:models[did])for(int axis=0;axis<3;++axis) {
+            const double value=position[axis];if(!std::isfinite(value))finite=0;
+            sums[axis]+=value;squares[axis]+=value*value;
+        }
+        fmt::print("MGSP_VALIDATE device={} frame={} particles={} finite={} sx={:.12g} sy={:.12g} sz={:.12g} qx={:.12g} qy={:.12g} qz={:.12g}\n",
+                   did,cur_frame,particle_count,finite,sums[0],sums[1],sums[2],squares[0],squares[1],squares[2]);
+        if(!finite || particle_count!=static_cast<int>(particle_counts[did])) {
+            std::fprintf(stderr,"MGSP_VALIDATION_FAILURE device=%d frame=%llu\n",did,static_cast<unsigned long long>(cur_frame));std::abort();
+        }
 		std::string fn = std::string {"model"} + "_dev[" + std::to_string(did) + "]_frame[" + std::to_string(cur_frame) + "].bgeo";
 		IO::insert_job([fn, model = models[did]]() {
 			write_partio<float, config::NUM_DIMENSIONS>(fn, model);

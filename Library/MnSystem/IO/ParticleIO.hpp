@@ -83,13 +83,17 @@ auto read_sdf(const std::string& fn, float ppc, float dx, int domainsize, vec<fl
 
 	pd.GenerateUniformSamples(samplePerLevelsetCell, samples);
 
-	scales = lengths / (maxs - mins) / maxns.cast<float>();
+	// Samples are in SDF grid-index coordinates.
+	// Fit their bounding box inside the requested lengths.
+	for (int d = 0; d < 3; ++d) {
+    		scales[d] = lengths[d] / static_cast<float>(maxns[d] - 1);
+	}
 	scale  = scales[0] < scales[1] ? scales[0] : scales[1];
 	scale  = scales[2] < scale ? scales[2] : scale;
 
 	for(int i = 0, size = samples.size() / 3; i < size; i++) {
 		vec<float, 3> p {samples[i * 3 + 0], samples[i * 3 + 1], samples[i * 3 + 2]};
-		p = (p - mins) * scale + offset;
+		p = p * scale + offset;
 		data.push_back(std::array<float, 3> {p[0], p[1], p[2]});
 	}
 	printf("[%f, %f, %f] - [%f, %f, %f], scale %f, parcount %d, lsdx %f, dx %f\n", mins[0], mins[1], mins[2], maxs[0], maxs[1], maxs[2], scale, (int) data.size(), levelsetDx, dx);
