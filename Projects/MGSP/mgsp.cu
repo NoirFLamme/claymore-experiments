@@ -100,12 +100,19 @@ int main() {
 	/// init
     const int interface_scene=mn::mgsp_env_int("MGSP_BENCH_INTERFACE",1,0,1);
     const int dense = mn::mgsp_env_int("MGSP_DENSE_BUCKET_SCENE",0,0,1);
+    const int hotspot = mn::mgsp_env_int("MGSP_BUCKET_HOTSPOT",0,0,1);
     if(interface_scene) {
         // Adjacent half boxes overlap in grid support across x=132 cells.
         for(int did=0;did<2;++did) {
             const int first_x=116+did*16;
             models[did]=mn::sample_uniform_box(mn::config::G_DX,
                 mn::ivec3{first_x,32,112},mn::ivec3{first_x+16,56,136});
+            if (hotspot) {
+                // Add 160 colocated samples in an interior cell, on each GPU.
+                // This is an occupancy stress test, not a physical benchmark.
+                const auto anchor = models[did].at(((8 * 24 + 12) * 24 + 12) * 8);
+                models[did].insert(models[did].end(), 160, anchor);
+            }
             // Synthetic occupancy stress: compress in Y/Z while retaining
             // all particles and leaving the cross-device X geometry unchanged.
             if (dense) {
@@ -118,6 +125,30 @@ int main() {
             }
         }
     } else init_models(models,SCENARIO);
+    if (hotspot) {
+        if (!interface_scene || dense) {
+            std::fprintf(stderr, "Hotspot requires the uncompressed interface scene.\n");
+            return 3;
+        }
+        for (int did=0; did<2; ++did) {
+            std::map<std::array<long, 3>, int> counts;
+            int peak = 0;
+            for (const auto& p : models[did]) {
+                const std::array<long, 3> cell {std::lround(p[0]/mn::config::G_DX)-2,
+                                                std::lround(p[1]/mn::config::G_DX)-2,
+                                                std::lround(p[2]/mn::config::G_DX)-2};
+                const int n = ++counts[cell];
+                if (n > peak) peak = n;
+            }
+            std::printf("MGSP_HOTSPOT_INPUT device=%d peak_cell=%d legacy_limit=%d\n",
+                        did, peak, mn::config::G_MAX_PARTICLES_IN_CELL);
+            if (peak <= mn::config::G_MAX_PARTICLES_IN_CELL) return 3;
+        }
+        if (!benchmark->pooled_indices) {
+            std::fprintf(stderr, "MGSP_HOTSPOT_REJECT: input exceeds legacy per-cell capacity\n");
+            return 4;
+        }
+    }
     std::printf("MGSP_BENCH_CONFIG devices=2 graphs=%d interface=%d frames=%d fps=%llu dt=%.9g threads=128\n",
         benchmark->use_cuda_graphs?1:0,interface_scene,benchmark->bench_frames,
         static_cast<unsigned long long>(benchmark->fps),benchmark->dt_default);
