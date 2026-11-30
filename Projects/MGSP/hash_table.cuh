@@ -181,6 +181,13 @@ struct Partition
 		//NOLINTNEXTLINE(readability-magic-numbers) Numbers are array indices to be printed
 		value_t cellno																											 = ((cellid[0] & config::G_BLOCKMASK) << (config::G_BLOCKBITS << 1)) | ((cellid[1] & config::G_BLOCKMASK) << config::G_BLOCKBITS) | (cellid[2] & config::G_BLOCKMASK);
 		int particle_id_in_cell																									 = atomicAdd(cell_particle_counts + static_cast<ptrdiff_t>(blockno) * config::G_BLOCKVOLUME + cellno, 1);
+        if (particle_id_in_cell >= config::G_MAX_PARTICLES_IN_CELL) {
+            printf("MGSP_BUCKET_OVERFLOW: block=%d cell=%d slot=%d limit=%d\n",
+                   static_cast<int>(blockno), static_cast<int>(cellno),
+                   static_cast<int>(particle_id_in_cell), config::G_MAX_PARTICLES_IN_CELL);
+            asm volatile("trap;");
+            return;
+        }
 		cellbuckets[blockno * config::G_PARTICLE_NUM_PER_BLOCK + cellno * config::G_MAX_PARTICLES_IN_CELL + particle_id_in_cell] = (dirtag * config::G_PARTICLE_NUM_PER_BLOCK) | particle_id_in_block;
 	}
 };

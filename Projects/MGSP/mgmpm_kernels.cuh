@@ -39,6 +39,13 @@ __global__ void build_particle_cell_buckets(uint32_t particle_counts, ParticleAr
 	coord																															   = coord / static_cast<int>(config::G_BLOCKSIZE);
 	auto blockno																													   = partition.query(coord);
 	auto particle_id_in_cell																										   = atomicAdd(partition.cell_particle_counts + blockno * config::G_BLOCKVOLUME + cellno, 1);
+        if (particle_id_in_cell >= config::G_MAX_PARTICLES_IN_CELL) {
+            printf("MGSP_BUCKET_OVERFLOW: block=%d cell=%d slot=%d limit=%d\n",
+                   static_cast<int>(blockno), static_cast<int>(cellno),
+                   static_cast<int>(particle_id_in_cell), config::G_MAX_PARTICLES_IN_CELL);
+            asm volatile("trap;");
+            return;
+        }
 	partition.cellbuckets[blockno * config::G_PARTICLE_NUM_PER_BLOCK + cellno * config::G_MAX_PARTICLES_IN_CELL + particle_id_in_cell] = static_cast<int>(particle_id);//NOTE:Explicit narrowing conversation.
 }
 __global__ void cell_bucket_to_block(const int* cell_particle_counts, const int* cellbuckets, int* particle_bucket_sizes, int* buckets) {
