@@ -1,0 +1,7 @@
+stream: 1 runs; mean loop=276.354604 ms; SD=0.000000 ms
+graph: 1 runs; mean loop=276.451547 ms; SD=0.000000 ms
+Graph loop time reduction: -0.035%
+PASS: both GPUs, particle counts, finite positions, and nonzero halo work/exchange
+Paired normalized position-moment tolerance passed; maximum absolute difference=0
+These aggregate checks do not establish full particle trajectory equivalence.
+PROFILED timings are diagnostic, not speedup evidence.

@@ -1,0 +1,7 @@
+case,device,steps,particles,init_peak_cell,step_peak_cell,peak_block,index_payload_mib
+regular_fixed,0,333,73728,8,8,512,1500.0
+regular_fixed,1,333,73728,8,8,512,1500.0
+regular_pool,0,333,73728,8,8,512,750.5625038146973
+regular_pool,1,333,73728,8,8,512,750.5625038146973
+hotspot_pool,0,333,73888,168,168,672,750.5637245178223
+hotspot_pool,1,333,73888,168,168,672,750.5637245178223

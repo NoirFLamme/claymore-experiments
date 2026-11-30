@@ -1,0 +1,3 @@
+run,mode,loop_ms,steps,particles_gpu0,particles_gpu1,scan_calls,workspace_allocations,workspace_bytes
+1,thrust,262.973734,333,73728,73728,1334,0,0
+1,cub,229.346634,333,73728,73728,1334,2,1534

@@ -1,0 +1,7 @@
+"""Shared palette for original diagrams inspired by the compact-storage figure."""
+INK = "#222222"
+BLUE, GREEN = "#286d9a", "#458454"
+AMBER, GRAY = "#a6473b", "#6e7478"
+PALE, MINT = "#a8cde3", "#b8dcb2"
+WARM, EMPTY, SAVED = "#f2c8bc", "#e8e8e8", "#f2f8ed"
+GRID, LINE = "#dddddd", "#777777"

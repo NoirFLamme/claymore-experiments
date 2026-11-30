@@ -1,0 +1,23 @@
+\subsection{Bucket storage and concentrated occupancy}
+\label{sec:bucket-results}
+Table~\ref{tab:bucket-memory} lists the measured cell occupancies and memory values. With 12,000 reserved blocks on each GPU, the regular-scene legacy layout used 1,500.00 MiB for bucket index storage. Moving to the shared pool and retaining fixed-stride block buckets cut this to 750.56 MiB per GPU (49.96\%). The regular case peaked at eight particles per cell, so it tested storage savings without stressing the legacy quota. On the hotspot case, pooled staging completed all 333 steps with a peak of 168 particles in a cell on each GPU, both at initialization and during stepping. The legacy layout was rejected by a host preflight check on this input because 168 exceeds its 128-entry quota.
+
+In the full simulation, fused packing further reduced the regular bucket footprint from 750.56 to 1.59 MiB per GPU (99.8\% relative to pooled fixed stride). The hotspot footprint was 750.56 versus 1.59 MiB after rounding. The accounting includes the index payloads, staging records, and the packed layout's new counters and offsets; unchanged cell and block counts and shared scan scratch are excluded. At this reservation, the fixed-stride pool uses $2\cdot 4\cdot 8{,}192\cdot B+8N+4$ bytes, whereas packing uses $20N+16B+4$ bytes, where $B$ is the reserved capacity per partition. The samples of total device usage fell from 4,110.8 to 3,360.8 MiB on each GPU (18.2\%). Figure~\ref{fig:bucket-results} separates these metrics: device usage includes other allocations and processes, and sampling can miss transient peaks.
+
+\input{table_bucket_memory.tex}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=.98\textwidth]{figures/bucket_results}
+\caption{Bucket-layout trade-off on two GPUs. (a) Accounted bucket storage per GPU on the regular scene; the vertical axis uses a log scale. (b) Maximum sampled device usage per GPU in separate diagnostic runs, identical for the two workloads at reported precision. (c) Median synchronized loop time over six pairs per workload; both layouts use pooled staging.}
+\label{fig:bucket-results}
+\end{figure*}
+
+\subsection{Cost of compacting the block buckets}
+In the standalone one-GPU test (Table~\ref{tab:bucket-micro}), fusing counting into append reduced the median paired time by 36.40\% on the regular workload and 36.70\% on the hotspot relative to the first packed implementation. It still cost about $9.4~\mu$s per invocation over fixed-stride scatter (28.41\% and 28.44\% median paired increases). The synthetic test verified that each index was written exactly once to the right block. It isolates the bucket pipeline and does not measure G2P2G or halo scheduling.
+
+\input{table_bucket_micro.tex}
+
+In the full two-GPU simulation (Table~\ref{tab:bucket-runtime}), the regular case took 258.823 ms with pooled fixed stride and 385.901 ms with fused packing (run medians). The median of the six paired changes was $+49.45\%$ (range $+44.26\%$ to $+52.42\%$). The hotspot case took 315.708 and 459.082 ms, respectively, with a median paired change of $+45.14\%$ (range $+41.90\%$ to $+49.38\%$). Every measured pair favored fixed stride on loop time. Both modes preserved per-GPU counts and agreed on first and second position moments within tolerance. The difference between synthetic and full-loop results does not localize the slowdown: packing moves count updates into G2P2G, while also changing access patterns and work in partition rebuilding. Stage-specific profiling is required to distinguish these effects.
+
+\input{table_bucket_runtime.tex}

@@ -1,0 +1,11 @@
+sequence,run,mode
+1,1,thrust
+2,1,cub
+3,2,cub
+4,2,thrust
+5,3,thrust
+6,3,cub
+7,4,cub
+8,4,thrust
+9,5,thrust
+10,5,cub

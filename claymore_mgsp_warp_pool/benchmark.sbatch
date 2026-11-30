@@ -16,7 +16,7 @@ src="$PWD/claymore_mgsp_warp_pool"
 out="$PWD/profiles/mgsp_warp_pool_$SLURM_JOB_ID"
 image=${MGSP_BUILD_IMAGE:?Export MGSP_BUILD_IMAGE with your NVHPC build image path}
 mkdir -p "$out"
-srun apptainer exec --nv --bind /SLURM:/SLURM "$image" bash -s -- "$src" "$out" "${1:-200}" <<'RUN'
+srun apptainer exec --nv --bind "${CLAYMORE_BIND_ROOT:-$PWD}:${CLAYMORE_BIND_ROOT:-$PWD}" "$image" bash -s -- "$src" "$out" "${1:-200}" <<'RUN'
 set -euo pipefail
 src=$1
 out=$2

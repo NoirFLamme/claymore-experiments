@@ -1,0 +1,8 @@
+{'case': 'regular_fixed', 'device': 0, 'steps': 333, 'particles': 73728, 'init_peak_cell': '8', 'step_peak_cell': 8, 'peak_block': 512, 'index_payload_mib': 1500.0}
+{'case': 'regular_fixed', 'device': 1, 'steps': 333, 'particles': 73728, 'init_peak_cell': '8', 'step_peak_cell': 8, 'peak_block': 512, 'index_payload_mib': 1500.0}
+{'case': 'regular_pool', 'device': 0, 'steps': 333, 'particles': 73728, 'init_peak_cell': '8', 'step_peak_cell': 8, 'peak_block': 512, 'index_payload_mib': 750.5625038146973}
+{'case': 'regular_pool', 'device': 1, 'steps': 333, 'particles': 73728, 'init_peak_cell': '8', 'step_peak_cell': 8, 'peak_block': 512, 'index_payload_mib': 750.5625038146973}
+{'case': 'hotspot_pool', 'device': 0, 'steps': 333, 'particles': 73888, 'init_peak_cell': '168', 'step_peak_cell': 168, 'peak_block': 672, 'index_payload_mib': 750.5637245178223}
+{'case': 'hotspot_pool', 'device': 1, 'steps': 333, 'particles': 73888, 'init_peak_cell': '168', 'step_peak_cell': 168, 'peak_block': 672, 'index_payload_mib': 750.5637245178223}
+PASS: regular-scene frame moments match within tolerance; hotspot exceeds the old limit on both GPUs.
+These diagnostics do not establish trajectory equivalence, total VRAM savings, or speedup.

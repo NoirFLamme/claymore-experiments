@@ -7,3 +7,27 @@ fix_compilation_database.py
 **/*.exe.manifest
 **/*.exe
 **/*.bgeo
+
+# Local build trees and benchmark output.
+/build-*/
+/logs/
+/profiles/
+/patch_backups/
+/graph_backups/
+*.lock
+*.log
+*.nsys-rep
+*.ncu-rep
+*.qdrep
+*.qdstrm
+*.sqlite
+*.sqlite-journal
+*.bgeo
+*.bak
+*.backup_*
+*.backup_counts_*
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.local

@@ -1,0 +1,12 @@
+regular: strided=258.823 ms, fused=385.901 ms, median paired change=+49.45%, range=+44.26%..+52.42%
+  strided GPU0: 750.563 MiB bucket storage; 4110.8 MiB max sampled device usage
+  strided GPU1: 750.563 MiB bucket storage; 4110.8 MiB max sampled device usage
+  fused GPU0: 1.589 MiB bucket storage; 3360.8 MiB max sampled device usage
+  fused GPU1: 1.589 MiB bucket storage; 3360.8 MiB max sampled device usage
+hotspot: strided=315.708 ms, fused=459.082 ms, median paired change=+45.14%, range=+41.90%..+49.38%
+  strided GPU0: 750.564 MiB bucket storage; 4110.8 MiB max sampled device usage
+  strided GPU1: 750.564 MiB bucket storage; 4110.8 MiB max sampled device usage
+  fused GPU0: 1.592 MiB bucket storage; 3360.8 MiB max sampled device usage
+  fused GPU1: 1.592 MiB bucket storage; 3360.8 MiB max sampled device usage
+PASS: both modes completed, preserved counts, and agreed on aggregate position moments within tolerance.
+Device usage includes other allocations/processes and samples can miss transient peaks.

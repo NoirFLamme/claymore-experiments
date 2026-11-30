@@ -1,0 +1,182 @@
+\documentclass[journal]{IEEEtran}
+\usepackage{amsmath,graphicx,booktabs,url,cite}
+\usepackage[hidelinks]{hyperref}
+\title{Reducing Scan Overhead and Particle-Index Storage in Claymore: A Two-GPU Study}
+\author{Ramy Korim\thanks{R. Korim is with King Fahd University of Petroleum and Minerals, Dhahran, Saudi Arabia.}}
+\begin{document}
+\maketitle
+\begin{abstract}
+Claymore accelerates the material point method by fusing particle--grid transfers and storing particle attributes in compact bins. Its sparse partition still incurs scan overhead, and uniformly sized particle-index buckets limit how many particles can occupy one cell. On two NVIDIA RTX A5000 GPUs, a CUB path with reusable workspace reduced mean simulation-loop time from 200.92 to 177.80 ms (11.51\%) over five pairs. Profiling found that 1,334 per-scan allocation--wait--free sequences disappeared while summed scan-kernel time remained nearly unchanged. To address the storage limitation, we introduced a shared staging pool that completed a 333-step hotspot test with 168 particles in one cell, above the original quota of 128. At the same block reservation, the pool reduced bucket storage from 1,500.00 to 750.56 MiB per GPU. Fusing counting with append and packing the block lists reduced bucket storage further to 1.59 MiB and sampled device usage by about 750 MiB per GPU. This mode increased median paired full-loop time by 45--49\%, making it a memory-saving option for the tested workloads.
+\end{abstract}
+\begin{IEEEkeywords}
+CUDA, exclusive scan, material point method, multi-GPU computing, particle indexing, performance profiling.
+\end{IEEEkeywords}
+\section{Introduction}
+\IEEEPARstart{T}{he} Material Point Method (MPM) represents a material with moving particles and uses a background grid to compute changes in motion. Simulations repeatedly transfer state between these two representations. A sparse GPU solver must also decide which grid blocks remain active and where to store associated particles. Improvements to the physical computation need not reduce the overhead of this bookkeeping.
+
+Claymore, the implementation accompanying Wang \emph{et al.}~\cite{wang,claymore}, fuses grid--particle transfers into a Grid-to-Particles-to-Grid (G2P2G) stage, packs particle attributes into compact bins, and schedules halo exchanges between GPUs. The sparse partition still has to be rebuilt as particles move. Section~7 of the original paper notes that the particle-index buckets use uniform reservations despite compact attribute storage, which restricts scenes with high local particle occupancy~\cite{wang}.
+
+This study evaluates three changes. First, it reuses CUB scan workspace and uses correlated CPU and GPU traces to explain the observed loop-time reduction. Second, it replaces fixed cell buckets with a shared staging pool and tests whether the pool can handle a deliberate occupancy hotspot on two GPUs. Third, it packs the remaining block lists by occupancy and fuses counting with append to reduce the extra work needed for packing. The experiments measure the resulting trade-off between index storage and loop time. Earlier partial CUDA Graph tests provide a comparison for the scan optimization; they are separate from the bucket-layout experiment.
+
+\section{Related Work}
+Particle-in-cell methods couple particle transport with computation on a grid. The affine particle-in-cell method of Jiang \emph{et al.} carries locally affine velocity information to improve transfers~\cite{apic}. Wang \emph{et al.} address GPU execution cost in MPM through fused transfers, data layout, and multi-GPU scheduling~\cite{wang}. Their approach provides the simulation baseline; this work preserves its transfer equations and halo decomposition.
+
+Parallel prefix scan is a standard primitive for assigning compact offsets. Merrill and Garland describe the decoupled look-back method implemented by CUB~\cite{merrill}. CUB exposes storage sizing and ownership to the caller~\cite{cub}. We evaluate the cost of invoking that primitive repeatedly in a simulation. CUDA Graphs offer a different way to reduce submission overhead by packaging dependent GPU operations~\cite{cuda}. Nsight Systems exports allow CUDA API submissions and GPU kernels to be matched by correlation identifiers~\cite{nsys}.
+
+\section{MPM Background and Claymore's Contributions}
+\label{sec:background}
+\subsection{The material point method}
+MPM separates persistent material state from the temporary grid used to solve the equations of motion. Material points move with the body and carry quantities such as mass, position, velocity, and deformation state. The background grid supplies fixed spatial locations at which to accumulate contributions, apply forces, and impose boundary conditions. This split lets the material undergo large deformation without requiring the background grid to deform with it~\cite{learnmpm,wang}.
+
+Figure~\ref{fig:mpm} shows the three parts of one conventional update. In \emph{particle to grid} (P2G), a particle scatters mass and momentum to nearby nodes using interpolation weights. Multiple particles can contribute to a node. In the \emph{grid update}, the solver advances nodal velocities using forces and applies boundary conditions. In \emph{grid to particle} (G2P), each particle gathers updated grid information to advance its position and material state. The particles carry the updated state into the following step, while the grid can be cleared and rebuilt~\cite{learnmpm}. The schematic illustrates transfer direction, not an exact interpolation stencil or a particular constitutive model.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/mpm_cycle}
+\caption{One conventional MPM update: scatter particle data, update the grid, and gather the result. Original schematic based on the algorithm illustration in Kumar and Kularathna~\cite{learnmpm}.}
+\label{fig:mpm}
+\end{figure}
+
+\subsection{Fused transfers across time steps}
+Claymore's G2P2G kernel combines G2P from step $k$ with P2G for step $k+1$, as shown in Fig.~\ref{fig:fusion}. These are transfers on opposite sides of the same particle update. The kernel reads the updated grid for step $k$, interpolates the particle motion, advances particles, and immediately scatters contributions to the destination grid. Intermediate quantities such as interpolated velocity can be consumed inside the fused kernel instead of being written to global memory and reread by a separate transfer kernel. Grid updates remain separate, and the grids and particle state use alternating buffers to keep reads and writes distinct~\cite{wang}.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/claymore_fusion}
+\caption{The fusion joins G2P in step $k$ and P2G for step $k+1$. Grid evolution and partition rebuilding stay outside the fused transfer. Simplified redraw of Wang \emph{et al.}, Fig.~4~\cite{wang}.}
+\label{fig:fusion}
+\end{figure}
+
+\subsection{Compact bins and multi-GPU exchange}
+Claymore keeps particle indices in hierarchical buckets and particle attributes in fixed-size bins. Within a bin, a structure-of-arrays layout places the same attribute for neighboring particles next to each other, supporting coalesced access. Spatial blocks can hold different numbers of particles, so Claymore assigns bins according to each block's current needs. Figure~\ref{fig:bins} shows why a scan is useful: if blocks A and B need two and three bins, respectively, their compact starting offsets are 0 and 2. The scan calculates the offsets; it does not allocate or fill particle bins itself~\cite{wang}.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/claymore_bins}
+\caption{Compact bin placement for two blocks with unequal storage needs. Adapted from the storage design in Wang \emph{et al.}, Figs.~7--8, using a new numerical example~\cite{wang}.}
+\label{fig:bins}
+\end{figure}
+
+For multiple GPUs, Claymore separates boundary work from interior work. Particles near a partition boundary may contribute to neighboring grid blocks, so those grid contributions must be exchanged and combined before the next grid update. Scheduling halo work first allows peer transfers to overlap with interior computation where dependencies and hardware permit. This scheduling opportunity is distinct from reducing the number or cost of scan calls~\cite{wang}.
+
+\subsection{Remaining overhead in partition rebuilding}
+G2P2G reduces transfer launches and repeated accesses to particle state. It leaves sparse partition rebuilding outside the fused stage. In Claymore's evaluated multi-GPU simulator (MGSP), each GPU issues two scans per simulation step: one to compact the active blocks and one to assign their bin offsets. The baseline trace shows a temporary allocation, an immediate stream wait, and a deallocation around each scan. The scan experiment tests whether these costs can be removed without changing the partition and bin-offset calculations. The graph experiment instead targets transfer-stage submissions and leaves the scans outside the captured region.
+
+\section{Implementation}
+\subsection{Scan call sites}
+The active-block scan converts flags to destinations when rebuilding the partition. The bin-count scan yields the starting bin for each active block. If block $i$ needs $c_i$ bins, its starting offset is
+\begin{equation}
+o_0=0,\qquad o_i=\sum_{j=0}^{i-1} c_j .
+\end{equation}
+The same helper serves both call sites. The experiment changes the helper's execution and workspace management, while preserving its inputs, output arrays, and call sites.
+
+\subsection{Reusable temporary storage}
+The helper in \path{Projects/MGSP/mgsp_benchmark.cuh} selects Thrust or CUB. The CUB path queries the required temporary bytes, allocates workspace on the owning GPU, and retains its pointer and byte capacity. It reuses the allocation until a larger request occurs. Growth waits for the compute stream before freeing the old allocation. Cleanup occurs on the owning GPU after the timed loop.
+
+Both scans on each device use the same compute stream and share that device's workspace. Consumers on the same stream see the fresh offsets in order; host readbacks and communication retain their existing synchronization. The reused buffer stores temporary data, not cached offsets. A separate verification mode compares every integer output from both implementations on identical inputs. Verification is excluded from benchmark timing.
+
+\subsection{Partial CUDA Graphs}
+The single-GPU graph groups grid clearing, cell-count reset, and fused G2P2G. Two instances represent the alternating buffer orientations. The cached version avoids updating unchanged clear and reset nodes. The multi-GPU version uses local graphs for the prelude and non-halo transfer on each GPU, again with separate instances for the two buffer orientations. Host decisions, scans, peer transfers, and existing stage boundaries remain outside the graphs. These experiments evaluate partial capture, rather than capture of an entire timestep.
+
+\input{advanced_layouts.tex}
+
+\section{Experimental Methodology}
+\subsection{Workloads and environment}
+The main workload uses two NVIDIA RTX A5000 GPUs on one Slurm node. It samples two adjacent fluid regions procedurally, with 73,728 particles per GPU, and uses 128 G2P2G threads, two frames at 1,200 fps, and a default timestep of $5\times10^{-6}$ s. Each run completes 333 steps. In the original scan comparison, each GPU performs one scan during initialization and two per step. Both variants include the same baseline correctness fixes: removal of a shadowed non-halo block index and use of the partition's bucket sizes.
+
+Release builds target SM~8.6 and use CUDA 12.2 from an NVHPC 23.7 Apptainer image. The profiled two-GPU scan runs use a PCIe \texttt{NODE} topology with NVIDIA driver 570.207 and Nsight Systems 2026.2.1. Supporting single-GPU experiments use an RTX A5000 and a 608,461-particle dragon scene. Runs affected by an earlier scene-coordinate conversion error are excluded. Differences in workload size and material preclude a direct scaling comparison between the single- and two-GPU experiments.
+
+\subsection{Timing protocol and validation}
+Both scan implementations use the same executable and scene, with CUDA Graphs disabled. Across five pairs, run order alternates between Thrust first and CUB first. The synchronized host timer covers the simulation loop, including its initialization, but excludes prior model construction and the final output flush and teardown. Results are reported as run-level means and sample standard deviations. The separate profiled pair is used to diagnose the measured behavior; it is excluded from the performance summary.
+
+Validation checks completed steps, particle counts, finite positions, halo activity, and normalized first and second position moments. Agreement in these moments is a check on aggregate behavior; it does not establish per-particle trajectory equivalence. A separate verification mode compares the integer outputs of the two scan implementations for identical inputs.
+
+\subsection{Bucket-layout experiments}
+The regular scene matches the two-GPU interface configuration above. The synthetic hotspot adds 160 colocated samples to one interior cell on each GPU, increasing the count from 73,728 to 73,888 particles per GPU and the peak cell occupancy from 8 to 168. It is an occupancy stress test, not a physical benchmark. All layout comparisons start with the same reservation of 12,000 blocks per GPU (per partition orientation).
+
+The legacy-versus-pool audit checks the cell quota and allocation sizes. The full-loop packing benchmark compares pooled fixed-stride output with fused packed output from one executable and one two-GPU allocation. Both modes use the same warp append policy, CUDA streams, CUB workspace reuse, and exact partition launches. Each scene has six alternating timing pairs after warmup, with occupancy and memory diagnostics disabled. Separate diagnostic runs sample device memory and record occupancy during initialization and stepping. Frame validation checks per-GPU particle counts and finite positions; first and second moments normalized by particle count are compared with relative tolerance $10^{-5}$ and absolute tolerance $10^{-6}$. Reported paired changes are medians of per-pair percentage differences, not ratios of separate medians.
+
+A standalone one-GPU microbenchmark tests the regular and hotspot occupancy patterns with fixed-stride, original packed, and fused packed output. It checks exact index placement, including when only a subset of lanes participate, and reports GPU-event timing for ten alternating pairs per comparison. These timings include the relevant resets and scan, but exclude the simulation's physics and communication.
+
+\section{Results}
+\subsection{Reusable scan workspace}
+Figure~\ref{fig:pair} shows all five unprofiled pairs. Thrust averaged $200.92\pm6.11$ ms and CUB with reuse averaged $177.80\pm1.63$ ms, with sample standard deviations across runs. The difference in means was 23.12 ms (11.51\%), a speedup of $1.13\times$. CUB was faster in all five pairs, including both execution orders; reductions ranged from 9.42\% to 15.69\%. Each run retained the expected particle count on both GPUs. CUB reported one 767-byte workspace allocation per GPU, with no growth required in this workload.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/paired_runtime}
+\caption{Simulation-loop time for five unprofiled two-GPU benchmark pairs. Each line connects the two measurements in a pair. Lower is better.}
+\label{fig:pair}
+\end{figure}
+
+\subsection{Trace evidence}
+The profiled pair took 262.97 ms with Thrust and 229.35 ms with CUB. The largest observed stage change was in \texttt{update\_partition}, which contains both scans and other operations (Fig.~\ref{fig:stage}). The mean stage duration changed from 168.71 to 78.33~$\mu$s on GPU~0, and from 170.73 to 81.90~$\mu$s on GPU~1. Halo and non-halo G2P2G durations changed little.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/partition_stage}
+\caption{Mean time per partition update in the profiled scan comparison. Values cover the complete update stage on each GPU, excluding the first 20 steps.}
+\label{fig:stage}
+\end{figure}
+
+The analysis matches GPU kernel names to runtime launches by correlation identifier. On each CPU thread it searches for a contiguous sequence of allocation, scan initialization and scan kernel launches, stream synchronization, and free. Thrust shows a matched sequence for each scan; CUB shows none (Table~\ref{tab:trace}). Both paths executed 1,334 scans, with summed scan kernel durations of 4.35 and 4.32 ms. Peer-copy and event-synchronization counts were unchanged. The measured evidence supports reduced allocation and immediate host waiting as the explanation for the improvement. It does not separate their contributions. Summed GPU or CPU API times can overlap and are not additive components of loop time.
+
+\begin{table}[t]
+\caption{CUDA API counts and summed kernel duration for the full process in the profiled two-GPU scan comparison.}
+\label{tab:trace}
+\centering
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Measurement & Thrust & CUB + reuse\\
+\midrule
+Matched scan API sequences & 1,334 & 0\\
+CUDA allocations & 1,400 & 68\\
+CUDA frees & 1,336 & 4\\
+Stream synchronizations & 8,026 & 6,694\\
+Event synchronizations & 5,340 & 5,340\\
+Peer-copy API calls & 668 & 668\\
+Scan kernel duration sum (ms) & 4.351 & 4.318\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\input{bucket_results.tex}
+
+\subsection{Graphs and launch configuration}
+Two-GPU graph evaluation averaged 208.95 ms with streams and 210.33 ms with graphs; the 0.66\% increase was small relative to run-level standard deviations of 4.46 and 5.07 ms. In the profiled two-GPU graph comparison, direct kernel submissions fell from 14,688 to 12,690, with 1,332 graph launches and 2,648 node updates. Both paths executed 14,688 GPU kernels and issued 8,026 stream synchronizations. Graph capture left scan allocation and synchronization intact. Single-GPU graph results likewise show no consistent improvement (Fig.~\ref{fig:graphs}); the longer cached case averaged 20.194 s with streams and 20.306 s with graphs.
+
+In a separate single-GPU tuning experiment, increasing G2P2G threads from 128 to 256 reduced mean stage time from 0.843 to 0.807 ms, and loop time from 374.82 to 360.61 ms (3.79\%), across ten runs per setting. This workload-specific result is not combined with the two-GPU scan improvement.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/graph_runtime}
+\caption{Change in mean simulation-loop time with CUDA Graphs relative to stream execution. Each comparison uses five unprofiled runs per mode. Positive values indicate longer loop times with graphs.}
+\label{fig:graphs}
+\end{figure}
+
+\section{Limitations and Reproducibility}
+The scan comparison changes the library interface, allocation policy, and immediate host synchronization together; it does not isolate their effects. Workload sizes, step counts, and GPU counts also limit generalization. The graph finding applies to the stages captured here.
+
+The concentrated scene tests one local occupancy pattern. The staging pool still assumes a fixed per-device particle population, and packing retains the 8,192-entry block encoding limit. Aggregate position moments do not establish that individual trajectories are identical. The measured memory delta is specific to the 12,000-block reservation. A separate legacy capacity audit found that starting at 1,024 blocks reduced reserved bucket storage to 128 MiB per GPU on the regular scene with no growth. A direct smaller-reservation comparison against pooled fixed stride is needed to determine when the packed layout offers a worthwhile additional saving. Further runs should vary occupancy, active blocks and GPU counts, and profile the transfer and partition stages separately.
+The accompanying artifact contains the benchmark summaries, CUDA trace exports, figure-generation and trace-analysis scripts, experimental patches, and replication instructions. The main two-GPU scene is generated procedurally. The upstream Claymore implementation is cited separately~\cite{claymore}.
+
+\noindent\textbf{Code and data availability:} \input{artifact-link.tex}
+\newpage
+\section{Conclusion}
+Reusable CUB workspace reduced two-GPU loop time by 11.51\% in the scan comparison. Shared staging addressed a separate constraint: Claymore processed 168 particles in a single cell, above the legacy limit of 128, while cutting bucket storage by about half at the same reservation. Fused packing then cut that remaining storage from 750.56 to 1.59 MiB per GPU, but increased full-loop time by 45--49\%. For the tested scenes the shared pool with fixed-stride block buckets is the faster of the two pooled layouts; fused packing offers an alternative when memory capacity matters more than loop time.
+
+\section*{AI Use Disclosure}
+OpenAI ChatGPT assisted with code suggestions, trace analysis, figure generation, and drafting. Measurements originated from the author's cluster experiments. The author is responsible for verifying the implementation, results, and manuscript.
+
+\newpage
+\begin{thebibliography}{00}
+\bibitem{wang} X. Wang \emph{et al.}, ``A massively parallel and scalable multi-GPU material point method,'' \emph{ACM Trans. Graph.}, vol. 39, no. 4, Art. no. 30, 2020, doi: 10.1145/3386569.3392442.
+\bibitem{claymore} Penn Graphics Research, Claymore. [Online]. Available: \url{https://github.com/penn-graphics-research/claymore}
+\bibitem{apic} C. Jiang, C. Schroeder, A. Selle, J. Teran, and A. Stomakhin, ``The affine particle-in-cell method,'' \emph{ACM Trans. Graph.}, vol. 34, no. 4, Art. no. 51, 2015, doi: 10.1145/2766996.
+\bibitem{merrill} D. Merrill and M. Garland, ``Single-pass parallel prefix scan with decoupled look-back,'' NVIDIA, Tech. Rep. NVR-2016-002, 2016.
+\bibitem{cub} NVIDIA, CUB DeviceScan, \emph{CUDA Core Compute Libraries}. [Online]. Available: \url{https://nvidia.github.io/cccl/cub/api/structcub_1_1DeviceScan.html}
+\bibitem{cuda} NVIDIA, CUDA programming guide: CUDA graphs. [Online]. Available: \url{https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html}
+\bibitem{nsys} NVIDIA, Nsight Systems: Post-collection analysis guide. [Online]. Available: \url{https://docs.nvidia.com/nsight-systems/AnalysisGuide/}
+\bibitem{learnmpm} K. Kumar and S. Kularathna, ``An introduction to the Material Point Method,'' \emph{Learn MPM}, 2022. [Online]. Available: \url{https://www.geoelements.org/LearnMPM/mpm.html}
+\end{thebibliography}
+\end{document}

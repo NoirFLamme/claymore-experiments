@@ -1,0 +1,6 @@
+thrust: 5 runs; mean loop=200.919011 ms; SD=6.110497 ms
+cub: 5 runs; mean loop=177.797511 ms; SD=1.632355 ms
+CUB loop time reduction: 11.508%
+PASS: both GPUs, particle counts, finite positions, and nonzero halo work/exchange
+Paired normalized position-moment tolerance passed; maximum absolute difference=0
+These aggregate checks do not establish full particle trajectory equivalence.

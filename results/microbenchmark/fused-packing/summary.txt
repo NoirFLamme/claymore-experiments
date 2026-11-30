@@ -1,0 +1,6 @@
+hotspot  fusion         packed=66.699 us fused=42.232 us; median paired change -36.70%
+hotspot  packing        strided=32.911 us packed=66.913 us; median paired change +103.31%
+hotspot  tradeoff       strided=32.873 us fused=42.240 us; median paired change +28.44%
+regular  fusion         packed=66.450 us fused=42.255 us; median paired change -36.40%
+regular  packing        strided=37.330 us packed=75.602 us; median paired change +102.52%
+regular  tradeoff       strided=32.909 us fused=42.263 us; median paired change +28.41%

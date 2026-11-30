@@ -1,0 +1,6 @@
+hotspot  append         scalar=6.572 us warp=6.602 us; median paired change +0.51%
+hotspot  append_scatter scalar=33.487 us warp=32.886 us; median paired change -1.81%
+hotspot  packing        strided=32.876 us packed=66.680 us; median paired change +102.80%
+regular  append         scalar=7.496 us warp=7.475 us; median paired change -0.27%
+regular  append_scatter scalar=38.001 us warp=37.304 us; median paired change -1.84%
+regular  packing        strided=32.955 us packed=66.701 us; median paired change +102.53%

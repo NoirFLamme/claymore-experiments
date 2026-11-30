@@ -1,0 +1,11 @@
+sequence,run,mode
+1,1,stream
+2,1,graph
+3,2,graph
+4,2,stream
+5,3,stream
+6,3,graph
+7,4,graph
+8,4,stream
+9,5,stream
+10,5,graph

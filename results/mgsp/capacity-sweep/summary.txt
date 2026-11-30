@@ -1,0 +1,7 @@
+{'capacity': 12000, 'device': 0, 'steps': 333, 'initial_bucket_mib': 1500.0, 'peak_bucket_mib': 1500.0, 'grew': 0, 'peak_cell': 8, 'peak_block': 512}
+{'capacity': 12000, 'device': 1, 'steps': 333, 'initial_bucket_mib': 1500.0, 'peak_bucket_mib': 1500.0, 'grew': 0, 'peak_cell': 8, 'peak_block': 512}
+{'capacity': 1024, 'device': 0, 'steps': 333, 'initial_bucket_mib': 128.0, 'peak_bucket_mib': 128.0, 'grew': 0, 'peak_cell': 8, 'peak_block': 512}
+{'capacity': 1024, 'device': 1, 'steps': 333, 'initial_bucket_mib': 128.0, 'peak_bucket_mib': 128.0, 'grew': 0, 'peak_cell': 8, 'peak_block': 512}
+{'capacity': 640, 'device': 0, 'steps': 333, 'initial_bucket_mib': 80.0, 'peak_bucket_mib': 120.0, 'grew': 1, 'peak_cell': 8, 'peak_block': 512}
+{'capacity': 640, 'device': 1, 'steps': 333, 'initial_bucket_mib': 80.0, 'peak_bucket_mib': 120.0, 'grew': 1, 'peak_cell': 8, 'peak_block': 512}
+PASS: complete audit and output checks; diagnostic run, not a benchmark.

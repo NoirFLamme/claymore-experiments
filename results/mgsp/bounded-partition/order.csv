@@ -1,0 +1,11 @@
+sequence,run,mode
+1,1,exact
+2,1,bounded
+3,2,bounded
+4,2,exact
+5,3,exact
+6,3,bounded
+7,4,bounded
+8,4,exact
+9,5,exact
+10,5,bounded
