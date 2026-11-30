@@ -99,12 +99,23 @@ int main() {
 	auto benchmark = std::make_unique<mn::MgspBenchmark>();
 	/// init
     const int interface_scene=mn::mgsp_env_int("MGSP_BENCH_INTERFACE",1,0,1);
+    const int dense = mn::mgsp_env_int("MGSP_DENSE_BUCKET_SCENE",0,0,1);
     if(interface_scene) {
         // Adjacent half boxes overlap in grid support across x=132 cells.
         for(int did=0;did<2;++did) {
             const int first_x=116+did*16;
             models[did]=mn::sample_uniform_box(mn::config::G_DX,
                 mn::ivec3{first_x,32,112},mn::ivec3{first_x+16,56,136});
+            // Synthetic occupancy stress: compress in Y/Z while retaining
+            // all particles and leaving the cross-device X geometry unchanged.
+            if (dense) {
+                const float y_center = 43.5f * mn::config::G_DX;
+                const float z_center = 123.5f * mn::config::G_DX;
+                for (auto& p : models[did]) {
+                    p[1] = y_center + 0.5f * (p[1] - y_center);
+                    p[2] = z_center + 0.5f * (p[2] - z_center);
+                }
+            }
         }
     } else init_models(models,SCENARIO);
     std::printf("MGSP_BENCH_CONFIG devices=2 graphs=%d interface=%d frames=%d fps=%llu dt=%.9g threads=128\n",

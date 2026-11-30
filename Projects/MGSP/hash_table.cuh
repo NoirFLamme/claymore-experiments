@@ -154,6 +154,13 @@ struct Partition
 		value_t tag = atomicCAS(&this->index(key), sentinel_v, 0);
 		if(tag == sentinel_v) {
 			value_t idx			   = atomicAdd(this->Instance<block_partition_>::count, 1);
+            // Reserve the trailing slot used by prefix-scan sentinels.
+            if (idx >= this->capacity - 1) {
+                printf("MGSP_BLOCK_CAPACITY_OVERFLOW idx=%d capacity=%d\n",
+                       static_cast<int>(idx), static_cast<int>(this->capacity));
+                asm volatile("trap;");
+                return -1;
+            }
 			this->index(key)	   = idx;
 			this->active_keys[idx] = key;///< created a record
 			return idx;

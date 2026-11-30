@@ -157,6 +157,8 @@ struct MgspBenchmark {
 	const int scan_mode = mgsp_env_int("MGSP_SCAN_MODE",0,0,2);
     // 0 = legacy staging; 1 = pinned exact grid; 2 = pinned bounded grid.
     const int partition_mode = mgsp_env_int("MGSP_PARTITION_MODE",0,0,2);
+    const int initial_partition_blocks = mgsp_env_int(
+        "MGSP_INITIAL_PARTITION_BLOCKS",config::G_MAX_ACTIVE_BLOCK,640,config::G_MAX_ACTIVE_BLOCK);
     const int bucket_audit_every = mgsp_env_int("MGSP_BUCKET_AUDIT_EVERY",0,0,1000000);
 	const bool use_cuda_graphs = mgsp_env_int("MGSP_USE_CUDA_GRAPHS",0,0,1)!=0;
 	const int bench_frames=mgsp_env_int("MGSP_BENCH_FRAMES",2,1,120);
@@ -245,7 +247,7 @@ struct MgspBenchmark {
 	void init_particles() {
 		auto& cu_dev = Cuda::ref_cuda_context(I);
 		cu_dev.set_context();
-		tmps[I].alloc(config::G_MAX_ACTIVE_BLOCK);
+		tmps[I].alloc(initial_partition_blocks);
         if (partition_mode != 0) {
             check_cuda_errors(cudaMallocHost(reinterpret_cast<void**>(&tmps[I].partition_readbacks),
                                              2 * sizeof(int)));
@@ -253,7 +255,7 @@ struct MgspBenchmark {
 		for(int copyid = 0; copyid < BIN_COUNT; copyid++) {
 			grid_blocks[copyid].emplace_back(DeviceAllocator {});
 			particle_bins[copyid].emplace_back(ParticleBuffer<config::get_material_type(I)> {DeviceAllocator {}});
-			partitions[copyid].emplace_back(DeviceAllocator {}, config::G_MAX_ACTIVE_BLOCK);
+			partitions[copyid].emplace_back(DeviceAllocator {}, initial_partition_blocks);
 		}
 		cu_dev.syncStream<streamIdx::COMPUTE>();
 		input_halo_grid_blocks.emplace_back(config::G_DEVICE_COUNT);
@@ -261,7 +263,7 @@ struct MgspBenchmark {
 		particles[I]			 = static_cast<ParticleArray>(spawn<particle_array_, orphan_signature>(DeviceAllocator {}));
 		checked_counts[I][0]	 = 0;
 		checked_counts[I][1]	 = 0;
-		cur_num_active_blocks[I] = config::G_MAX_ACTIVE_BLOCK;
+		cur_num_active_blocks[I] = initial_partition_blocks;
 		cur_num_active_bins[I]	 = config::G_MAX_PARTICLE_BIN;
 		/// tail-recursion optimization
 		if constexpr(I + 1 < config::G_DEVICE_COUNT) {
@@ -443,7 +445,8 @@ struct MgspBenchmark {
 		if(exterior_block_count[did] > cur_num_active_blocks[did] * config::NUM_DIMENSIONS / 4 && checked_counts[did][0] == 0) {
 			cur_num_active_blocks[did] = cur_num_active_blocks[did] * config::NUM_DIMENSIONS / 2;
 			checked_counts[did][0]	   = 2;
-			fmt::print(fmt::emphasis::bold, "resizing blocks {} -> {}\n", exterior_block_count[did], cur_num_active_blocks[did]);
+			fmt::print("MGSP_CAPACITY_GROW device={} exterior={} target={}\n",
+                       did, exterior_block_count[did], cur_num_active_blocks[did]);
 		}
 		if(bincount[did] > cur_num_active_bins[did] * config::NUM_DIMENSIONS / 4 && checked_counts[did][1] == 0) {
 			cur_num_active_bins[did] = cur_num_active_bins[did] * config::NUM_DIMENSIONS / 2;
@@ -703,7 +706,7 @@ struct MgspBenchmark {
 					/// check capacity
 					if(checked_counts[did][0] > 0) {
                         if(use_cuda_graphs)reset_device_graphs(did);
-						grid_blocks[0][did].resize(DeviceAllocator {}, cur_num_active_blocks[did]);
+						grid_blocks[0][did].check_capacity(DeviceAllocator {}, cur_num_active_blocks[did]);
 					}
 					/// rearrange grid blocks
 					timer.tick();
@@ -714,7 +717,7 @@ struct MgspBenchmark {
 					/// check capacity
 					if(checked_counts[did][0] > 0) {
                         if(use_cuda_graphs)reset_device_graphs(did);
-						grid_blocks[1][did].resize(DeviceAllocator {}, cur_num_active_blocks[did]);
+						grid_blocks[1][did].check_capacity(DeviceAllocator {}, cur_num_active_blocks[did]);
 						tmps[did].resize(cur_num_active_blocks[did]);
 					}
 				});
