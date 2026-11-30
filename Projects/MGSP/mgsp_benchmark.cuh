@@ -74,6 +74,9 @@ struct MgspBenchmark {
         void* scan_workspace = nullptr;
         std::size_t scan_workspace_bytes = 0;
         unsigned scan_calls = 0, scan_allocations = 0, scan_verified = 0;
+        int* partition_readbacks = nullptr; // Two pinned host slots per worker.
+        unsigned bounded_updates = 0, early_waits = 0, bounded_fallbacks = 0;
+        uint64_t active_blocks_total = 0, launched_blocks_total = 0;
 		void* base;
 
 		int* d_tmp;
@@ -151,6 +154,8 @@ struct MgspBenchmark {
 	/// control
 	std::atomic_bool b_running;
 	const int scan_mode = mgsp_env_int("MGSP_SCAN_MODE",0,0,2);
+    // 0 = legacy staging; 1 = pinned exact grid; 2 = pinned bounded grid.
+    const int partition_mode = mgsp_env_int("MGSP_PARTITION_MODE",0,0,2);
 	const bool use_cuda_graphs = mgsp_env_int("MGSP_USE_CUDA_GRAPHS",0,0,1)!=0;
 	const int bench_frames=mgsp_env_int("MGSP_BENCH_FRAMES",2,1,120);
 	std::array<std::array<MgspStageGraph,2>,config::G_DEVICE_COUNT> prelude_graphs;
@@ -220,6 +225,12 @@ struct MgspBenchmark {
 		for(auto& th: ths) {
 			th.join();
 		}
+        for (auto& scratch : tmps) {
+            if (scratch.partition_readbacks != nullptr) {
+                check_cuda_errors(cudaFreeHost(scratch.partition_readbacks));
+                scratch.partition_readbacks = nullptr;
+            }
+        }
 	}
 
 	//TODO: Maybe implement?
@@ -233,6 +244,10 @@ struct MgspBenchmark {
 		auto& cu_dev = Cuda::ref_cuda_context(I);
 		cu_dev.set_context();
 		tmps[I].alloc(config::G_MAX_ACTIVE_BLOCK);
+        if (partition_mode != 0) {
+            check_cuda_errors(cudaMallocHost(reinterpret_cast<void**>(&tmps[I].partition_readbacks),
+                                             2 * sizeof(int)));
+        }
 		for(int copyid = 0; copyid < BIN_COUNT; copyid++) {
 			grid_blocks[copyid].emplace_back(DeviceAllocator {});
 			particle_bins[copyid].emplace_back(ParticleBuffer<config::get_material_type(I)> {DeviceAllocator {}});
@@ -340,6 +355,11 @@ struct MgspBenchmark {
             fmt::print("MGSP_SCAN_STATS device={} mode={} calls={} allocations={} bytes={} verified={}\n",
                        did, scan_mode, scratch.scan_calls, scratch.scan_allocations,
                        scratch.scan_workspace_bytes, scratch.scan_verified);
+            if (partition_mode != 0) {
+                fmt::print("MGSP_PARTITION_STATS device={} mode={} bounded_updates={} early_waits={} fallback={} active_blocks={} launched_blocks={}\n",
+                           did, partition_mode, scratch.bounded_updates, scratch.early_waits,
+                           scratch.bounded_fallbacks, scratch.active_blocks_total, scratch.launched_blocks_total);
+            }
             if (scratch.scan_workspace != nullptr) {
                 check_cuda_errors(cudaStreamSynchronize(Cuda::ref_cuda_context(did).stream_compute()));
                 check_cuda_errors(cudaFree(scratch.scan_workspace));
@@ -603,23 +623,66 @@ struct MgspBenchmark {
 					cu_dev.compute_launch({(nbcount[did] * config::G_BLOCKVOLUME + 127) / 128, 128}, mark_active_grid_blocks, static_cast<uint32_t>(nbcount[did]), grid_blocks[1][did], active_block_marks);
 					cu_dev.compute_launch({(exterior_block_count[did] + 1 + 127) / 128, 128}, mark_active_particle_blocks, exterior_block_count[did] + 1, partitions[rollid][did].particle_bucket_sizes, sources);
 					exclusive_scan(exterior_block_count[did] + 1, sources, destinations, cu_dev);
-					/// building new partition
-					// block count
-					check_cuda_errors(cudaMemcpyAsync(partitions[rollid ^ 1][did].count, destinations + exterior_block_count[did], sizeof(int), cudaMemcpyDefault, cu_dev.stream_compute()));
-					check_cuda_errors(cudaMemcpyAsync(&partition_block_count[did], destinations + exterior_block_count[did], sizeof(int), cudaMemcpyDefault, cu_dev.stream_compute()));
-					cu_dev.compute_launch({(exterior_block_count[did] + 255) / 256, 256}, exclusive_scan_inverse, exterior_block_count[did], static_cast<const int*>(destinations), sources);
-					// indextable, activeKeys, particle_bucket_size, buckets
-					partitions[rollid ^ 1][did].reset_table(cu_dev.stream_compute());
-					cu_dev.syncStream<streamIdx::COMPUTE>();
-					cu_dev.compute_launch({partition_block_count[did], 128}, update_partition, static_cast<uint32_t>(partition_block_count[did]), static_cast<const int*>(sources), partitions[rollid][did], partitions[rollid ^ 1][did]);
-					// bin_offsets
-					{
-						int* bin_sizes = tmps[did].bin_sizes;
-						cu_dev.compute_launch({(partition_block_count[did] + 1 + 127) / 128, 128}, compute_bin_capacity, partition_block_count[did] + 1, static_cast<const int*>(partitions[rollid ^ 1][did].particle_bucket_sizes), bin_sizes);
-						exclusive_scan(partition_block_count[did] + 1, bin_sizes, partitions[rollid ^ 1][did].bin_offsets, cu_dev);
-						check_cuda_errors(cudaMemcpyAsync(&bincount[did], partitions[rollid ^ 1][did].bin_offsets + partition_block_count[did], sizeof(int), cudaMemcpyDefault, cu_dev.stream_compute()));
-						cu_dev.syncStream<streamIdx::COMPUTE>();
-					}
+                    auto& next = partitions[rollid ^ 1][did];
+                    auto& scratch = tmps[did];
+                    const int exterior = exterior_block_count[did];
+                    const auto stream = static_cast<cudaStream_t>(cu_dev.stream_compute());
+                    // The compacted set is a subset of the exterior candidates.
+                    // The padded offset output must have room for its sentinel.
+                    const bool bounded = partition_mode == 2 && exterior > 0 && exterior < next.capacity;
+                    if (partition_mode == 2 && !bounded) ++scratch.bounded_fallbacks;
+                    int* host_active = scratch.partition_readbacks
+                        ? scratch.partition_readbacks : &partition_block_count[did];
+                    int* host_bins = scratch.partition_readbacks
+                        ? scratch.partition_readbacks + 1 : &bincount[did];
+
+                    check_cuda_errors(cudaMemcpyAsync(next.count, destinations + exterior,
+                                                      sizeof(int), cudaMemcpyDeviceToDevice, stream));
+                    if (!bounded) {
+                        check_cuda_errors(cudaMemcpyAsync(host_active, destinations + exterior,
+                                                          sizeof(int), cudaMemcpyDeviceToHost, stream));
+                    }
+                    cu_dev.compute_launch({(exterior + 255) / 256, 256}, exclusive_scan_inverse,
+                                          exterior, static_cast<const int*>(destinations), sources);
+                    next.reset_table(stream);
+
+                    if (!bounded) {
+                        cu_dev.syncStream<streamIdx::COMPUTE>();
+                        partition_block_count[did] = *host_active;
+                        if (partition_mode != 0) ++scratch.early_waits;
+                    }
+                    const int grid_blocks_to_launch = bounded ? exterior : partition_block_count[did];
+                    const int* gpu_count = bounded ? next.count : nullptr;
+                    cu_dev.compute_launch({grid_blocks_to_launch, 128}, update_partition,
+                                          static_cast<uint32_t>(grid_blocks_to_launch),
+                                          static_cast<const int*>(sources), partitions[rollid][did], next, gpu_count);
+
+                    int* bin_sizes = scratch.bin_sizes;
+                    const int scan_length = grid_blocks_to_launch + 1;
+                    if (bounded) {
+                        cu_dev.compute_launch({(scan_length + 127) / 128, 128},
+                                              compute_bin_capacity_bounded, scan_length, gpu_count,
+                                              static_cast<const int*>(next.particle_bucket_sizes), bin_sizes);
+                    } else {
+                        cu_dev.compute_launch({(scan_length + 127) / 128, 128}, compute_bin_capacity,
+                                              scan_length, static_cast<const int*>(next.particle_bucket_sizes), bin_sizes);
+                    }
+                    exclusive_scan(scan_length, bin_sizes, next.bin_offsets, cu_dev);
+                    if (bounded) {
+                        check_cuda_errors(cudaMemcpyAsync(host_active, next.count,
+                                                          sizeof(int), cudaMemcpyDeviceToHost, stream));
+                    }
+                    // The prefix at the padded end equals the actual bin total.
+                    check_cuda_errors(cudaMemcpyAsync(host_bins, next.bin_offsets + grid_blocks_to_launch,
+                                                      sizeof(int), cudaMemcpyDeviceToHost, stream));
+                    cu_dev.syncStream<streamIdx::COMPUTE>();
+                    if (bounded) partition_block_count[did] = *host_active;
+                    bincount[did] = *host_bins;
+                    if (partition_mode != 0) {
+                        if (bounded) ++scratch.bounded_updates;
+                        scratch.active_blocks_total += partition_block_count[did];
+                        scratch.launched_blocks_total += grid_blocks_to_launch;
+                    }
 					timer.tock(fmt::format("GPU[{}] frame {} step {} update_partition", did, cur_frame, cur_step));
 
 					/// neighboring blocks

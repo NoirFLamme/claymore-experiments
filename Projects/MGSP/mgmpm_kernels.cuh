@@ -59,6 +59,15 @@ __global__ void compute_bin_capacity(uint32_t block_count, int const* particle_b
 	}
 	bin_sizes[blockno] = (particle_bucket_sizes[blockno] + config::G_BIN_CAPACITY - 1) / config::G_BIN_CAPACITY;
 }
+// Write every element of the bounded scan, including its trailing zero.
+__global__ void compute_bin_capacity_bounded(int length, const int* active_count,
+                                             const int* particle_bucket_sizes, int* bin_sizes) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= length) return;
+    bin_sizes[i] = i < *active_count
+        ? (particle_bucket_sizes[i] + config::G_BIN_CAPACITY - 1) / config::G_BIN_CAPACITY
+        : 0;
+}
 __global__ void init_adv_bucket(const int* particle_bucket_sizes, int* buckets) {
 	int particle_counts = particle_bucket_sizes[blockIdx.x];
 	int* bucket			= buckets + static_cast<size_t>(blockIdx.x) * config::G_PARTICLE_NUM_PER_BLOCK;
@@ -1409,10 +1418,14 @@ __global__ void mark_active_particle_blocks(uint32_t block_count, const int* __r
 }
 
 template<typename Partition>
-__global__ void update_partition(uint32_t block_count, const int* __restrict__ source_nos, const Partition partition, Partition next_partition) {
+__global__ void update_partition(uint32_t block_count, const int* __restrict__ source_nos,
+                                 const Partition partition, Partition next_partition,
+                                 const int* device_block_count) {
 	__shared__ std::size_t source_no[1];//NOLINT(modernize-avoid-c-arrays) Cannot declare shared memory as std::array?
 	std::size_t blockno = blockIdx.x;
-	if(blockno >= block_count) {
+	// The predicate is uniform across the entire CUDA block.
+    if (device_block_count != nullptr) block_count = static_cast<uint32_t>(*device_block_count);
+    if(blockno >= block_count) {
 		return;
 	}
 	if(threadIdx.x == 0) {
