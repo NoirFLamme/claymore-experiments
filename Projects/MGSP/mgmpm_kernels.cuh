@@ -75,9 +75,10 @@ __global__ void compute_bin_capacity_bounded(int length, const int* active_count
         ? (particle_bucket_sizes[i] + config::G_BIN_CAPACITY - 1) / config::G_BIN_CAPACITY
         : 0;
 }
-__global__ void init_adv_bucket(const int* particle_bucket_sizes, int* buckets) {
+__global__ void init_adv_bucket(const int* particle_bucket_sizes, int* buckets, const int* packed_offsets) {
 	int particle_counts = particle_bucket_sizes[blockIdx.x];
-	int* bucket			= buckets + static_cast<size_t>(blockIdx.x) * config::G_PARTICLE_NUM_PER_BLOCK;
+	int* bucket			= buckets + (packed_offsets ? static_cast<std::size_t>(packed_offsets[blockIdx.x])
+                                              : static_cast<std::size_t>(blockIdx.x) * config::G_PARTICLE_NUM_PER_BLOCK);
 	for(int particle_id_in_block = static_cast<int>(threadIdx.x); particle_id_in_block < particle_counts; particle_id_in_block += static_cast<int>(blockDim.x)) {
 		bucket[particle_id_in_block] = (dir_offset(ivec3 {0, 0, 0}) * config::G_PARTICLE_NUM_PER_BLOCK) | particle_id_in_block;
 	}
@@ -167,7 +168,7 @@ template<typename ParticleArray, typename Partion>
 __global__ void array_to_buffer(ParticleArray particle_array, ParticleBuffer<MaterialE::J_FLUID> particle_buffer, Partion partition) {
 	uint32_t blockno	= blockIdx.x;
 	int particle_counts = partition.particle_bucket_sizes[blockno];
-	auto* bucket		= partition.blockbuckets + static_cast<size_t>(blockno) * config::G_PARTICLE_NUM_PER_BLOCK;
+	auto* bucket		= partition.bucket_data(blockno);
 	for(int particle_id_in_block = static_cast<int>(threadIdx.x); particle_id_in_block < particle_counts; particle_id_in_block += static_cast<int>(blockDim.x)) {
 		auto particle_id  = bucket[particle_id_in_block];
 		auto particle_bin = particle_buffer.ch(_0, partition.bin_offsets[blockno] + particle_id_in_block / config::G_BIN_CAPACITY);
@@ -184,7 +185,7 @@ template<typename ParticleArray, typename Partion>
 __global__ void array_to_buffer(ParticleArray particle_array, ParticleBuffer<MaterialE::FIXED_COROTATED> particle_buffer, Partion partition) {
 	uint32_t blockno	= blockIdx.x;
 	int particle_counts = partition.particle_bucket_sizes[blockno];
-	auto* bucket		= partition.blockbuckets + static_cast<size_t>(blockno) * config::G_PARTICLE_NUM_PER_BLOCK;
+	auto* bucket		= partition.bucket_data(blockno);
 	for(int particle_id_in_block = static_cast<int>(threadIdx.x); particle_id_in_block < particle_counts; particle_id_in_block += static_cast<int>(blockDim.x)) {
 		auto particle_id  = bucket[particle_id_in_block];
 		auto particle_bin = particle_buffer.ch(_0, partition.bin_offsets[blockno] + particle_id_in_block / config::G_BIN_CAPACITY);
@@ -209,7 +210,7 @@ template<typename ParticleArray, typename Partion>
 __global__ void array_to_buffer(ParticleArray particle_array, ParticleBuffer<MaterialE::SAND> particle_buffer, Partion partition) {
 	uint32_t blockno	= blockIdx.x;
 	int particle_counts = partition.particle_bucket_sizes[blockno];
-	auto* bucket		= partition.blockbuckets + static_cast<size_t>(blockno) * config::G_PARTICLE_NUM_PER_BLOCK;
+	auto* bucket		= partition.bucket_data(blockno);
 	for(int particle_id_in_block = static_cast<int>(threadIdx.x); particle_id_in_block < particle_counts; particle_id_in_block += static_cast<int>(blockDim.x)) {
 		auto particle_id  = bucket[particle_id_in_block];
 		auto particle_bin = particle_buffer.ch(_0, partition.bin_offsets[blockno] + particle_id_in_block / config::G_BIN_CAPACITY);
@@ -236,7 +237,7 @@ template<typename ParticleArray, typename Partion>
 __global__ void array_to_buffer(ParticleArray particle_array, ParticleBuffer<MaterialE::NACC> particle_buffer, Partion partition) {
 	uint32_t blockno	= blockIdx.x;
 	int particle_counts = partition.particle_bucket_sizes[blockno];
-	auto* bucket		= partition.blockbuckets + static_cast<size_t>(blockno) * config::G_PARTICLE_NUM_PER_BLOCK;
+	auto* bucket		= partition.bucket_data(blockno);
 	for(int particle_id_in_block = static_cast<int>(threadIdx.x); particle_id_in_block < particle_counts; particle_id_in_block += static_cast<int>(blockDim.x)) {
 		auto particle_id  = bucket[particle_id_in_block];
 		auto particle_bin = particle_buffer.ch(_0, partition.bin_offsets[blockno] + particle_id_in_block / config::G_BIN_CAPACITY);
@@ -498,7 +499,7 @@ __global__ void g2p2g(float dt, float new_dt, const ivec3* __restrict__ blocks, 
 		int source_pidib;
 		ivec3 base_index;
 		{
-			int advect = partition.blockbuckets[src_blockno * config::G_PARTICLE_NUM_PER_BLOCK + particle_id_in_block];
+			int advect = partition.bucket_data(src_blockno)[particle_id_in_block];
 			dir_components(advect / config::G_PARTICLE_NUM_PER_BLOCK, base_index);
 			base_index += blockid;
 			advection_source_blockno = prev_partition.query(base_index);
@@ -740,7 +741,7 @@ __global__ void g2p2g(float dt, float new_dt, const ivec3* __restrict__ blocks, 
 		int source_pidib;
 		ivec3 base_index;
 		{
-			int advect = partition.blockbuckets[src_blockno * config::G_PARTICLE_NUM_PER_BLOCK + particle_id_in_block];
+			int advect = partition.bucket_data(src_blockno)[particle_id_in_block];
 			dir_components(advect / config::G_PARTICLE_NUM_PER_BLOCK, base_index);
 			base_index += blockid;
 			advection_source_blockno = prev_partition.query(base_index);
@@ -985,7 +986,7 @@ __global__ void g2p2g(float dt, float new_dt, const ivec3* __restrict__ blocks, 
 		int source_pidib;
 		ivec3 base_index;
 		{
-			int advect = partition.blockbuckets[src_blockno * config::G_PARTICLE_NUM_PER_BLOCK + particle_id_in_block];
+			int advect = partition.bucket_data(src_blockno)[particle_id_in_block];
 			dir_components(advect / config::G_PARTICLE_NUM_PER_BLOCK, base_index);
 			base_index += blockid;
 			advection_source_blockno = prev_partition.query(base_index);
@@ -1236,7 +1237,7 @@ __global__ void g2p2g(float dt, float new_dt, const ivec3* __restrict__ blocks, 
 		int source_pidib;
 		ivec3 base_index;
 		{
-			int advect = partition.blockbuckets[src_blockno * config::G_PARTICLE_NUM_PER_BLOCK + particle_id_in_block];
+			int advect = partition.bucket_data(src_blockno)[particle_id_in_block];
 			dir_components(advect / config::G_PARTICLE_NUM_PER_BLOCK, base_index);
 			base_index += blockid;
 			advection_source_blockno = prev_partition.query(base_index);
@@ -1440,11 +1441,15 @@ __global__ void update_partition(uint32_t block_count, const int* __restrict__ s
 		auto source_blockid					= partition.active_keys[source_no[0]];
 		next_partition.active_keys[blockno] = source_blockid;
 		next_partition.reinsert(static_cast<int>(blockno));
-		next_partition.particle_bucket_sizes[blockno] = partition.particle_bucket_sizes[source_no[0]];
+        next_partition.particle_bucket_sizes[blockno] = partition.particle_bucket_sizes[source_no[0]];
+        if (next_partition.packed_buckets)
+            next_partition.bucket_offsets[blockno] = partition.bucket_offsets[source_no[0]];
 	}
-	__syncthreads();
+    // Packed records already reside in the next buffer. Only remap block offsets.
+    if (next_partition.packed_buckets) return;
+    __syncthreads();
 
-	auto particle_counts = next_partition.particle_bucket_sizes[blockno];
+    auto particle_counts = next_partition.particle_bucket_sizes[blockno];
 	for(int particle_id_in_block = static_cast<int>(threadIdx.x); particle_id_in_block < particle_counts; particle_id_in_block += static_cast<int>(blockDim.x)) {
 		next_partition.blockbuckets[blockno * config::G_PARTICLE_NUM_PER_BLOCK + particle_id_in_block] = partition.blockbuckets[source_no[0] * config::G_PARTICLE_NUM_PER_BLOCK + particle_id_in_block];
 	}
@@ -1535,7 +1540,7 @@ template<typename Partition, typename ParticleBuffer, typename ParticleArray>
 __global__ void retrieve_particle_buffer(Partition partition, Partition prev_partition, ParticleBuffer particle_buffer, ParticleArray particle_array, int* parcount) {
 	int particle_counts	  = partition.particle_bucket_sizes[blockIdx.x];
 	ivec3 blockid		  = partition.active_keys[blockIdx.x];
-	auto advection_bucket = partition.blockbuckets + blockIdx.x * config::G_PARTICLE_NUM_PER_BLOCK;
+	auto advection_bucket = partition.bucket_data(blockIdx.x);
 	// auto particle_offset = partition.bin_offsets[blockIdx.x];
 	for(int particle_id_in_block = static_cast<int>(threadIdx.x); particle_id_in_block < particle_counts; particle_id_in_block += static_cast<int>(blockDim.x)) {
 		auto advect = advection_bucket[particle_id_in_block];

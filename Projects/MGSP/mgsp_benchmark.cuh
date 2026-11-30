@@ -13,6 +13,7 @@
 #include <MnSystem/IO/ParticleIO.hpp>
 #include <array>
 #include <map>
+#include <utility>
 #include <cstdio>
 #include <cstdlib>
 #include <cub/device/device_scan.cuh>
@@ -161,6 +162,8 @@ struct MgspBenchmark {
     const int initial_partition_blocks = mgsp_env_int(
         "MGSP_INITIAL_PARTITION_BLOCKS",config::G_MAX_ACTIVE_BLOCK,640,config::G_MAX_ACTIVE_BLOCK);
     const bool pooled_indices = mgsp_env_int("MGSP_POOLED_INDICES",0,0,1)!=0;
+    const bool packed_buckets = mgsp_env_int("MGSP_PACKED_BUCKETS",0,0,1)!=0;
+    const bool warp_pool_append = mgsp_env_int("MGSP_WARP_POOL_APPEND",0,0,1)!=0;
     const int bucket_audit_every = mgsp_env_int("MGSP_BUCKET_AUDIT_EVERY",0,0,1000000);
 	const bool use_cuda_graphs = mgsp_env_int("MGSP_USE_CUDA_GRAPHS",0,0,1)!=0;
 	const int bench_frames=mgsp_env_int("MGSP_BENCH_FRAMES",2,1,120);
@@ -190,6 +193,10 @@ struct MgspBenchmark {
 		, fps(mgsp_env_int("MGSP_BENCH_FPS",1200,1,2400))
 		, host_data()
 		, b_running(true) {
+        if (packed_buckets && !pooled_indices) {
+            fmt::print(stderr, "MGSP_PACKED_BUCKETS requires MGSP_POOLED_INDICES=1.\n");
+            std::abort();
+        }
         if (pooled_indices && use_cuda_graphs) {
             fmt::print(stderr, "MGSP_POOLED_INDICES requires streams for this prototype.\n");
             std::abort();
@@ -237,9 +244,18 @@ struct MgspBenchmark {
 		}
         for (int did=0; did<config::G_DEVICE_COUNT; ++did) {
             auto& pool = partitions[0][did];
-            if (!pool.index_pool) continue;
+            if (!pool.pool_written) continue;
             check_cuda_errors(cudaSetDevice(did));
-            check_cuda_errors(cudaFree(pool.index_pool));
+            if (pool.index_pool) check_cuda_errors(cudaFree(pool.index_pool));
+            if (pool.slotted_pool) check_cuda_errors(cudaFree(pool.slotted_pool));
+            if (packed_buckets) {
+                for (int r=0; r<BIN_COUNT; ++r) {
+                    const auto& p = partitions[r][did];
+                    check_cuda_errors(cudaFree(p.blockbuckets));
+                    check_cuda_errors(cudaFree(p.bucket_offsets));
+                    check_cuda_errors(cudaFree(p.packed_counts));
+                }
+            }
             check_cuda_errors(cudaFree(pool.pool_written));
         }
         for (auto& scratch : tmps) {
@@ -268,7 +284,7 @@ struct MgspBenchmark {
 		for(int copyid = 0; copyid < BIN_COUNT; copyid++) {
 			grid_blocks[copyid].emplace_back(DeviceAllocator {});
 			particle_bins[copyid].emplace_back(ParticleBuffer<config::get_material_type(I)> {DeviceAllocator {}});
-			partitions[copyid].emplace_back(DeviceAllocator {}, initial_partition_blocks, pooled_indices);
+			partitions[copyid].emplace_back(DeviceAllocator {}, initial_partition_blocks, pooled_indices, packed_buckets);
 		}
 		cu_dev.syncStream<streamIdx::COMPUTE>();
 		input_halo_grid_blocks.emplace_back(config::G_DEVICE_COUNT);
@@ -291,9 +307,19 @@ struct MgspBenchmark {
         if (pooled_indices) {
             auto& a = partitions[0][devid];
             auto& b = partitions[1][devid];
-            if (a.index_pool || model.empty() || model.size() > config::G_MAX_PARTICLE_NUM) std::abort();
-            a.index_pool = b.index_pool = static_cast<MgspBucketRecord*>(
-                DeviceAllocator{}.allocate(sizeof(MgspBucketRecord) * model.size()));
+            a.warp_pool_append = b.warp_pool_append = warp_pool_append;
+            fmt::print("MGSP_POOL_APPEND_MODE device={} warp={} packed={}\n",
+                       devid, warp_pool_append ? 1 : 0, packed_buckets ? 1 : 0);
+            if (a.pool_written || model.empty() || model.size() > config::G_MAX_PARTICLE_NUM) std::abort();
+            if (packed_buckets) {
+                a.slotted_pool = b.slotted_pool = static_cast<MgspSlottedRecord*>(
+                    DeviceAllocator{}.allocate(sizeof(MgspSlottedRecord) * model.size()));
+                a.blockbuckets = static_cast<int*>(DeviceAllocator{}.allocate(sizeof(int) * model.size()));
+                b.blockbuckets = static_cast<int*>(DeviceAllocator{}.allocate(sizeof(int) * model.size()));
+            } else {
+                a.index_pool = b.index_pool = static_cast<MgspBucketRecord*>(
+                    DeviceAllocator{}.allocate(sizeof(MgspBucketRecord) * model.size()));
+            }
             a.pool_written = b.pool_written = static_cast<int*>(DeviceAllocator{}.allocate(sizeof(int)));
             a.index_pool_capacity = b.index_pool_capacity = static_cast<int>(model.size());
         }
@@ -375,6 +401,30 @@ struct MgspBenchmark {
         }
     }
 
+    template<typename CudaContext>
+    void build_buckets(Partition<1>& source, Partition<1>& payload_owner, int candidates,
+                       CudaContext& cu_dev) {
+        if (!packed_buckets) {
+            source.build_particle_buckets(cu_dev, candidates);
+            return;
+        }
+        if (candidates <= 0 || candidates >= source.capacity ||
+            source.index_pool_capacity != payload_owner.index_pool_capacity) {
+            fmt::print(stderr, "MGSP_PACKED_INVALID_CAPACITY\n");
+            std::abort();
+        }
+        const int n = source.index_pool_capacity;
+        // Include the zero sentinel so the GPU can check the total without a host wait.
+        exclusive_scan(candidates + 1, source.packed_counts, source.bucket_offsets, cu_dev);
+        cu_dev.compute_launch({(n + 255) / 256, 256}, mgsp_scatter_slotted, n, candidates,
+            static_cast<const int*>(source.pool_written),
+            static_cast<const MgspSlottedRecord*>(source.slotted_pool),
+            static_cast<const int*>(source.packed_counts),
+            static_cast<const int*>(source.bucket_offsets), payload_owner.blockbuckets);
+        // G2P2G has finished reading old counts. Publish the new counts for compaction.
+        std::swap(source.particle_bucket_sizes, source.packed_counts);
+    }
+
     void finish_scan_workspaces() {
         issue([this](int did) {
             auto& scratch = tmps[did];
@@ -438,7 +488,7 @@ struct MgspBenchmark {
         if(!use_cuda_graphs) {
             if(prelude) {
                 if(ngrid>0)grid_blocks[1][did].reset(ngrid,cu_dev);
-                partition.reset_index_pool(cu_dev.stream_compute());
+                partition.reset_index_pool(cu_dev.stream_compute(), exterior_block_count[did]);
                 if(elements)check_cuda_errors(cudaMemsetAsync(partition.cell_particle_counts,0,sizeof(int)*elements,cu_dev.stream_compute()));
             }
             if(work>0)cu_dev.compute_launch({work,128,(512*3*4)+(512*4*4)},g2p2g,dt,next_dt,blocks,particle_buffer,next_particle,prev,partition,grid,next_grid);
@@ -646,7 +696,8 @@ struct MgspBenchmark {
                         audit_bucket_occupancy(did, "step", partitions[rollid][did],
                                                exterior_block_count[did], cu_dev);
                     }
-                    partitions[rollid][did].build_particle_buckets(cu_dev, exterior_block_count[did]);
+                    build_buckets(partitions[rollid][did], partitions[rollid ^ 1][did],
+                                  exterior_block_count[did], cu_dev);
 
 					int* active_block_marks = tmps[did].active_block_marks;
 					int* destinations		= tmps[did].destinations;
@@ -866,8 +917,14 @@ struct MgspBenchmark {
         };
         const uint64_t slots = slots_per_partition(partitions[0][did].capacity)
                              + slots_per_partition(partitions[1][did].capacity);
-        const uint64_t payload = slots * sizeof(int) * (pooled_indices ? 1 : 2)
-            + (pooled_indices ? sizeof(MgspBucketRecord) * particle_counts[did] + sizeof(int) : 0);
+        const uint64_t payload = packed_buckets
+            ? (sizeof(MgspSlottedRecord) + 2 * sizeof(int)) * particle_counts[did] + sizeof(int)
+              + 2 * sizeof(int) * (partitions[0][did].capacity + partitions[1][did].capacity)
+            : slots * sizeof(int) * (pooled_indices ? 1 : 2)
+              + (pooled_indices ? sizeof(MgspBucketRecord) * particle_counts[did] + sizeof(int) : 0);
+        std::size_t free_bytes = 0, total_bytes = 0;
+        check_cuda_errors(cudaMemGetInfo(&free_bytes, &total_bytes));
+        fmt::print("MGSP_DEVICE_MEMORY device={} used_bytes={}\n", did, total_bytes - free_bytes);
         fmt::print("MGSP_BUCKET_AUDIT device={} phase={} step={} particles={} candidates={} active={} "
                    "cells_per_block={} cell_limit={} peak_cell={} peak_block={} entries={} "
                    "bucket_payload_bytes={} histogram={}\n",
@@ -889,12 +946,14 @@ struct MgspBenchmark {
 			timer.tick();
 			cu_dev.reset_mem();
 			// particle block
-            partitions[rollid ^ 1][did].reset_index_pool(cu_dev.stream_compute());
+            partitions[rollid ^ 1][did].reset_index_pool(cu_dev.stream_compute(),
+                                                          partition_block_count[did]);
             cu_dev.compute_launch({(particle_counts[did] + 255) / 256, 256},
                                   mgsp_bucket_init, particle_counts[did], particles[did], partitions[rollid ^ 1][did]);
 			// bucket, bin_offsets
 			cu_dev.syncStream<streamIdx::COMPUTE>();
-            partitions[rollid ^ 1][did].build_particle_buckets(cu_dev, partition_block_count[did]);
+            build_buckets(partitions[rollid ^ 1][did], partitions[rollid ^ 1][did],
+                          partition_block_count[did], cu_dev);
             audit_bucket_occupancy(did, "init", partitions[rollid ^ 1][did],
                                    partition_block_count[did], cu_dev);
 			{
@@ -928,13 +987,18 @@ struct MgspBenchmark {
 
 			/// need to copy halo tag info as well
 			partitions[rollid ^ 1][did].copy_to(partitions[rollid][did], exterior_block_count[did], cu_dev.stream_compute());
+            if (packed_buckets) {
+                check_cuda_errors(cudaMemcpyAsync(partitions[rollid][did].bucket_offsets,
+                    partitions[rollid ^ 1][did].bucket_offsets, sizeof(int) * partition_block_count[did],
+                    cudaMemcpyDeviceToDevice, cu_dev.stream_compute()));
+            }
 			check_cuda_errors(cudaMemcpyAsync(partitions[rollid][did].active_keys, partitions[rollid ^ 1][did].active_keys, sizeof(ivec3) * exterior_block_count[did], cudaMemcpyDefault, cu_dev.stream_compute()));
 			cu_dev.syncStream<streamIdx::COMPUTE>();
 
 			timer.tick();
 			grid_blocks[0][did].reset(nbcount[did], cu_dev);
 			cu_dev.compute_launch({(particle_counts[did] + 255) / 256, 256}, rasterize, particle_counts[did], particles[did], grid_blocks[0][did], partitions[rollid][did], dt, get_mass(did));
-			cu_dev.compute_launch({partition_block_count[did], 128}, init_adv_bucket, static_cast<const int*>(partitions[rollid][did].particle_bucket_sizes), partitions[rollid][did].blockbuckets);
+			cu_dev.compute_launch({partition_block_count[did], 128}, init_adv_bucket, static_cast<const int*>(partitions[rollid][did].particle_bucket_sizes), partitions[rollid][did].blockbuckets, static_cast<const int*>(partitions[rollid][did].bucket_offsets));
 			cu_dev.syncStream<streamIdx::COMPUTE>();
 			timer.tock(fmt::format("GPU[{}] step {} init_grid", did, cur_step));
 		});

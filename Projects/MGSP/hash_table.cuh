@@ -4,6 +4,7 @@
 #include <MnSystem/Cuda/HostUtils.hpp>
 
 #include "mgmpm_kernels.cuh"
+#include "mgsp_packed_bucket.cuh"
 #include "settings.h"
 
 //NOLINTNEXTLINE(cppcoreguidelines-macro-usage) Macro usage necessary here for preprocessor if
@@ -75,30 +76,6 @@ using block_partition_ = Structural<StructuralType::HASH, Decorator<StructuralAl
 //NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables, readability-identifier-naming)
 
 //NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic) Using pointer arithmetics cause library and allocators do so.
-// One staging record per local particle, shared by the two partition orientations.
-struct MgspBucketRecord { int block; int entry; };
-
-__global__ void mgsp_scatter_bucket_pool(int limit, const int* count,
-                                         const MgspBucketRecord* records, int blocks,
-                                         int* sizes, int* buckets) {
-    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (i >= limit || i >= *count) return;
-    const auto record = records[i];
-    if (record.block < 0 || record.block >= blocks) {
-        printf("MGSP_POOL_INVALID_DEST block=%d candidates=%d\n", record.block, blocks);
-        asm volatile("trap;");
-        return;
-    }
-    const int slot = atomicAdd(sizes + record.block, 1);
-    if (slot >= config::G_PARTICLE_NUM_PER_BLOCK) {
-        printf("MGSP_BLOCK_BUCKET_OVERFLOW block=%d slot=%d\n", record.block, slot);
-        asm volatile("trap;");
-        return;
-    }
-    buckets[static_cast<std::size_t>(record.block) * config::G_PARTICLE_NUM_PER_BLOCK + slot] =
-        record.entry;
-}
-
 template<int Opt = 1>
 struct Partition
 	: Instance<block_partition_>
@@ -115,22 +92,38 @@ struct Partition
 	int* blockbuckets;
 	int* bin_offsets;
     bool pooled_indices;
+    bool warp_pool_append = false;
+    bool packed_buckets;
+    int* bucket_offsets = nullptr;
+    int* packed_counts = nullptr;
+    MgspSlottedRecord* slotted_pool = nullptr;
+
+    __device__ __forceinline__ int* bucket_data(std::size_t block) const {
+        return blockbuckets + (packed_buckets ? static_cast<std::size_t>(bucket_offsets[block])
+                                              : block * config::G_PARTICLE_NUM_PER_BLOCK);
+    }
     MgspBucketRecord* index_pool = nullptr; // Owned by the benchmark, per device.
     int* pool_written = nullptr;
     int index_pool_capacity = 0;
 
-    void reset_index_pool(cudaStream_t stream) const {
+    void reset_index_pool(cudaStream_t stream, int candidates) const {
         if (pooled_indices) check_cuda_errors(cudaMemsetAsync(pool_written, 0, sizeof(int), stream));
+        if (packed_buckets)
+            check_cuda_errors(cudaMemsetAsync(packed_counts, 0, (candidates + 1) * sizeof(int), stream));
     }
 
 	template<typename Allocator>
-	Partition(Allocator allocator, int max_block_count, bool pooled = false)
-        : halo_base_t {allocator, max_block_count}, pooled_indices(pooled) {
+	Partition(Allocator allocator, int max_block_count, bool pooled = false, bool packed = false)
+        : halo_base_t {allocator, max_block_count}, pooled_indices(pooled), packed_buckets(packed) {
 		allocate_table(allocator, max_block_count);
 		cell_particle_counts  = static_cast<int*>(allocator.allocate(sizeof(int) * max_block_count * config::G_BLOCKVOLUME));
 		particle_bucket_sizes = static_cast<int*>(allocator.allocate(sizeof(int) * max_block_count));
 		cellbuckets			  = pooled_indices ? nullptr : static_cast<int*>(allocator.allocate(sizeof(int) * max_block_count * config::G_BLOCKVOLUME * config::G_MAX_PARTICLES_IN_CELL));
-		blockbuckets		  = static_cast<int*>(allocator.allocate(sizeof(int) * max_block_count * config::G_PARTICLE_NUM_PER_BLOCK));
+		blockbuckets = packed_buckets ? nullptr : static_cast<int*>(allocator.allocate(sizeof(int) * max_block_count * config::G_PARTICLE_NUM_PER_BLOCK));
+        if (packed_buckets) {
+            bucket_offsets = static_cast<int*>(allocator.allocate(sizeof(int) * max_block_count));
+            packed_counts = static_cast<int*>(allocator.allocate(sizeof(int) * max_block_count));
+        }
 		bin_offsets			  = static_cast<int*>(allocator.allocate(sizeof(int) * max_block_count));
 
 		/// init
@@ -151,13 +144,22 @@ struct Partition
 		allocator.deallocate(cell_particle_counts, sizeof(int) * this->capacity * config::G_BLOCKVOLUME);
 		allocator.deallocate(particle_bucket_sizes, sizeof(int) * this->capacity);
 		if (cellbuckets) allocator.deallocate(cellbuckets, sizeof(int) * this->capacity * config::G_BLOCKVOLUME * config::G_MAX_PARTICLES_IN_CELL);
-		allocator.deallocate(blockbuckets, sizeof(int) * this->capacity * config::G_PARTICLE_NUM_PER_BLOCK);
+        if (packed_buckets) {
+            allocator.deallocate(bucket_offsets, sizeof(int) * this->capacity);
+            allocator.deallocate(packed_counts, sizeof(int) * this->capacity);
+        } else {
+            allocator.deallocate(blockbuckets, sizeof(int) * this->capacity * config::G_PARTICLE_NUM_PER_BLOCK);
+        }
 		allocator.deallocate(bin_offsets, sizeof(int) * this->capacity);
 
 		cell_particle_counts  = static_cast<int*>(allocator.allocate(sizeof(int) * capacity * config::G_BLOCKVOLUME));
 		particle_bucket_sizes = static_cast<int*>(allocator.allocate(sizeof(int) * capacity));
 		cellbuckets			  = pooled_indices ? nullptr : static_cast<int*>(allocator.allocate(sizeof(int) * capacity * config::G_BLOCKVOLUME * config::G_MAX_PARTICLES_IN_CELL));
-		blockbuckets		  = static_cast<int*>(allocator.allocate(sizeof(int) * capacity * config::G_PARTICLE_NUM_PER_BLOCK));
+		if (!packed_buckets) blockbuckets = static_cast<int*>(allocator.allocate(sizeof(int) * capacity * config::G_PARTICLE_NUM_PER_BLOCK));
+        if (packed_buckets) {
+            bucket_offsets = static_cast<int*>(allocator.allocate(sizeof(int) * capacity));
+            packed_counts = static_cast<int*>(allocator.allocate(sizeof(int) * capacity));
+        }
 		bin_offsets			  = static_cast<int*>(allocator.allocate(sizeof(int) * capacity));
 
 		resize_table(allocator, capacity);
@@ -176,7 +178,7 @@ struct Partition
 		check_cuda_errors(cudaMemsetAsync(this->particle_bucket_sizes, 0, sizeof(int) * (count + 1), cu_dev.stream_compute()));
         if (pooled_indices) {
             cu_dev.compute_launch({(index_pool_capacity + 255) / 256, 256},
-                mgsp_scatter_bucket_pool, index_pool_capacity, static_cast<const int*>(pool_written),
+                mgsp_scatter_bucket_pool<config::G_PARTICLE_NUM_PER_BLOCK>, index_pool_capacity, static_cast<const int*>(pool_written),
                 static_cast<const MgspBucketRecord*>(index_pool), count, particle_bucket_sizes, blockbuckets);
         } else {
             cu_dev.compute_launch({count, config::G_BLOCKVOLUME}, cell_bucket_to_block,
@@ -225,14 +227,22 @@ struct Partition
                             (cellid[2] & config::G_BLOCKMASK);
         const int cell_slot = atomicAdd(cell_particle_counts +
                                        static_cast<std::size_t>(blockno) * config::G_BLOCKVOLUME + cellno, 1);
-        if (pooled_indices) {
-            const int i = atomicAdd(pool_written, 1);
-            if (i >= index_pool_capacity) {
-                printf("MGSP_POOL_OVERFLOW slot=%d limit=%d\n", i, index_pool_capacity);
+        if (packed_buckets) {
+            const int slot = atomicAdd(packed_counts + blockno, 1);
+            if (slot >= config::G_PARTICLE_NUM_PER_BLOCK) {
+                printf("MGSP_BLOCK_BUCKET_OVERFLOW block=%d slot=%d\n", static_cast<int>(blockno), slot);
                 asm volatile("trap;");
                 return;
             }
-            index_pool[i] = MgspBucketRecord{static_cast<int>(blockno), entry};
+            const int i = mgsp_pool_slot(pool_written, warp_pool_append);
+            if (i >= index_pool_capacity) {
+                asm volatile("trap;");
+                return;
+            }
+            slotted_pool[i] = {static_cast<int>(blockno), entry, slot};
+        } else if (pooled_indices) {
+            mgsp_append_pool(index_pool, pool_written, index_pool_capacity,
+                             static_cast<int>(blockno), entry, warp_pool_append);
         } else {
             if (cell_slot >= config::G_MAX_PARTICLES_IN_CELL) {
                 printf("MGSP_BUCKET_OVERFLOW: block=%d cell=%d slot=%d limit=%d\n",
