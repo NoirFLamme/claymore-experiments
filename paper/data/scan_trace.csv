@@ -1,3 +1,0 @@
-mode,scan_envelopes,malloc,free,stream_sync,event_sync,peer_copies,scan_gpu_ms
-Thrust,1334,1400,1336,8026,5340,668,4.351
-CUB,0,68,4,6694,5340,668,4.318

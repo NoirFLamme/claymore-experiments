@@ -1,3 +1,0 @@
-scene,pairs,strided_median_ms,packed_median_ms,median_paired_change_pct,min_paired_change_pct,max_paired_change_pct
-regular,6,258.823,385.901,49.45,44.26,52.42
-hotspot,6,315.708,459.082,45.14,41.90,49.38

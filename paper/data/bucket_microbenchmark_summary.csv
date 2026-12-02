@@ -1,7 +1,0 @@
-scene,comparison,baseline_median_us,variant_median_us,median_paired_change_pct
-regular,original_packed_vs_strided,37.330,75.602,102.52
-regular,fused_vs_original_packed,66.450,42.255,-36.40
-regular,fused_vs_strided,32.909,42.263,28.41
-hotspot,original_packed_vs_strided,32.911,66.913,103.31
-hotspot,fused_vs_original_packed,66.699,42.232,-36.70
-hotspot,fused_vs_strided,32.873,42.240,28.44

@@ -1,6 +1,0 @@
-scene,layout,particles_per_gpu,steps,initial_blocks,step_peak_cell,bucket_mib,device_sample_mib
-regular,legacy,73728,333,12000,8,1500.000,
-regular,pool_strided,73728,333,12000,8,750.563,4110.8
-regular,pool_packed,73728,333,12000,8,1.589,3360.8
-hotspot,pool_strided,73888,333,12000,168,750.564,4110.8
-hotspot,pool_packed,73888,333,12000,168,1.592,3360.8

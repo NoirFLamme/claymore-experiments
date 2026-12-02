@@ -1,5 +1,0 @@
-workload,stream_ms,graph_ms
-One GPU short baseline,359.763,360.397
-One GPU short cached,356.980,356.081
-One GPU longer cached,20193.740,20305.660
-Two GPUs short,208.948462,210.325547
