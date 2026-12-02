@@ -2,7 +2,7 @@
 
 Research artifact for **Reducing Scan Overhead and Particle-Index Storage in Claymore: A Two-GPU Study** (Ramy Korim). This repository extends the [original Claymore implementation](https://github.com/penn-graphics-research/claymore) at commit `3b19462f15892bd12291189e997f5b052784cf61`. See [UPSTREAM.md](UPSTREAM.md) for original documentation, attribution, and citation. The original [license](LICENSE) is retained.
 
-[Manuscript PDF](paper/manuscript.pdf) · [Raw run-level summaries](results/README.md) · [Reproduction instructions](REPRODUCE.md)
+ [Raw run-level summaries](results/README.md) · [Reproduction instructions](REPRODUCE.md)
 
 The study compares reusable CUB scan workspace, pooled particle-index staging, and fused packing for a CUDA material point method solver. The scan comparison reduced mean loop time by 11.51% on the tested two-GPU workload. Shared staging handled a hotspot of 168 particles per cell, above the legacy quota of 128. Fused packing saved about 750 MiB of sampled device memory per GPU relative to pooled fixed-stride output, with a 45–49% median paired loop-time penalty. These comparisons use different baselines and are not additive.
 
